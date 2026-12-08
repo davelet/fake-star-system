@@ -1,0 +1,4 @@
+# 本机未安装 Visual Studio / MSVC link.exe，
+# 且 PATH 上的 link.exe 是 PortableGit 自带的（非链接器），故固定使用 gnu 工具链。
+[toolchain]
+channel = "stable-x86_64-pc-windows-gnu"
