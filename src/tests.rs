@@ -861,6 +861,74 @@ fn helio_and_moon_merge_behavior() {
 
 /* ============================ 背景星空 ============================ */
 
+/* ============================ 外部数据装载 ============================ */
+
+/// 外部 JSON 装载的天体表必须完整：数量、关键字段、卫星挂载正确。
+#[test]
+fn world_tables_from_external_json() {
+    let w = World::new();
+    assert_eq!(w.bodies.len(), 12, "天体数量");
+    assert_eq!(w.moons.len(), 8, "卫星数量");
+    assert_eq!(w.probes.len(), 3, "探测器数量");
+    assert_eq!(w.stars.len(), 19, "恒星数量");
+    assert_eq!(crate::world::zones().len(), 2, "区域带数量");
+    assert_eq!(crate::world::shells().len(), 2, "壳层数量");
+
+    // 关键字段抽查
+    let earth = w.body("earth");
+    assert_eq!(earth.name, "地球");
+    assert!((earth.dist - 1.0).abs() < 1e-12);
+    assert!((earth.rkm - 6_371.0).abs() < 1e-9);
+    assert_eq!(earth.cat, crate::world::Cat::Planet);
+
+    let sun = w.body("sun");
+    assert!((sun.rkm - 695_700.0).abs() < 1e-9);
+    assert_eq!(sun.cat, crate::world::Cat::Star);
+
+    let pluto = w.body("pluto");
+    assert_eq!(pluto.cat, crate::world::Cat::Dwarf);
+
+    // 卫星必须挂在正确的母星旁（月球随地球移动）
+    let moon = w.moons.iter().find(|m| m.name == "月球").expect("月球");
+    assert_eq!(moon.parent, "earth");
+    let d = ((moon.x - earth.x).powi(2) + (moon.y - earth.y).powi(2)).sqrt();
+    assert!(
+        (d - moon.a).abs() < 1e-9,
+        "月球应距地球 a={} AU，实际 {d}",
+        moon.a
+    );
+
+    // 备注字段
+    let v1 = w
+        .probes
+        .iter()
+        .find(|p| p.name == "旅行者 1 号")
+        .expect("v1");
+    assert_eq!(v1.note, "1 光日");
+
+    // 坐标必须换算过（不能还是 0）
+    assert!(earth.x != 0.0 || earth.y != 0.0);
+    let proxima = w
+        .stars
+        .iter()
+        .find(|s| s.name == "比邻星")
+        .expect("proxima");
+    assert!(proxima.x != 0.0 && proxima.y != 0.0);
+}
+
+/// 打包链路无损：解压内嵌数据后必须与源文件 data/world.json 逐字节一致。
+#[test]
+fn embedded_world_json_roundtrips_source_file() {
+    use std::io::Read;
+
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(crate::world::WORLD_JSON_GZ)
+        .read_to_string(&mut text)
+        .expect("解压内嵌 world.json.gz");
+    let source = include_str!("../data/world.json");
+    assert_eq!(text, source, "内嵌压缩数据与 data/world.json 不一致");
+}
+
 /// 星空底图：星点属性合法、方向向量为单位向量、固定种子可复现。
 #[test]
 fn sky_starfield_sane_and_deterministic() {

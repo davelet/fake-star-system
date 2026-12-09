@@ -6,7 +6,7 @@ use std::f64::consts::TAU;
 
 use eframe::egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
 
-use crate::world::{C_AU_PER_S, LY_AU, SHELLS, World, ZONES, fmt_dist, fmt_light, nice_step};
+use crate::world::{C_AU_PER_S, LY_AU, World, fmt_dist, fmt_light, nice_step};
 
 const BG: Color32 = Color32::from_rgb(5, 7, 13);
 const FG: Color32 = Color32::from_rgb(232, 237, 247);
@@ -602,7 +602,7 @@ fn draw_grid(painter: &Painter, view: &View, rect: Rect) {
 
 fn draw_zones(painter: &Painter, view: &View, rect: Rect) {
     let center = view.screen_of(0.0, 0.0, rect);
-    for z in ZONES {
+    for z in crate::world::zones() {
         let r0 = z.r0 * view.scale;
         let r1 = z.r1 * view.scale;
         if r1 < 2.0 {
@@ -615,7 +615,7 @@ fn draw_zones(painter: &Painter, view: &View, rect: Rect) {
         ring_label(painter, view, rect, z.r0, &format!("{} 内缘", z.name));
         ring_label(painter, view, rect, z.r1, &format!("{} 外缘", z.name));
     }
-    for sh in SHELLS {
+    for sh in crate::world::shells() {
         let st = Stroke::new(1.2, rgb(sh.rgb, 180));
         draw_ring(painter, center, sh.r * view.scale, rect, st);
         ring_label(painter, view, rect, sh.r, sh.name);

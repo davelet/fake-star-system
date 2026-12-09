@@ -1,0 +1,60 @@
+{
+  "bodies": [
+    { "id": "sun", "name": "太阳", "cat": "star", "dist_au": 0.0, "rkm": 695700.0, "lon_deg": 0.0, "rgb": [255, 210, 122], "pri": 0 },
+    { "id": "mercury", "name": "水星", "cat": "planet", "dist_au": 0.387, "rkm": 2439.7, "lon_deg": 252.25, "rgb": [184, 176, 165], "pri": 8 },
+    { "id": "venus", "name": "金星", "cat": "planet", "dist_au": 0.723, "rkm": 6051.8, "lon_deg": 181.98, "rgb": [232, 201, 138], "pri": 7 },
+    { "id": "earth", "name": "地球", "cat": "planet", "dist_au": 1.0, "rkm": 6371.0, "lon_deg": 100.46, "rgb": [90, 169, 230], "pri": 1 },
+    { "id": "mars", "name": "火星", "cat": "planet", "dist_au": 1.524, "rkm": 3389.5, "lon_deg": 355.45, "rgb": [224, 112, 74], "pri": 6 },
+    { "id": "ceres", "name": "谷神星", "cat": "dwarf", "dist_au": 2.767, "rkm": 469.7, "lon_deg": 153.9, "rgb": [168, 162, 154], "pri": 20 },
+    { "id": "jupiter", "name": "木星", "cat": "planet", "dist_au": 5.203, "rkm": 69911.0, "lon_deg": 34.4, "rgb": [217, 160, 116], "pri": 3 },
+    { "id": "saturn", "name": "土星", "cat": "planet", "dist_au": 9.537, "rkm": 58232.0, "lon_deg": 49.94, "rgb": [227, 207, 154], "pri": 4 },
+    { "id": "uranus", "name": "天王星", "cat": "planet", "dist_au": 19.191, "rkm": 25362.0, "lon_deg": 313.23, "rgb": [159, 216, 224], "pri": 5 },
+    { "id": "neptune", "name": "海王星", "cat": "planet", "dist_au": 30.07, "rkm": 24622.0, "lon_deg": 304.88, "rgb": [95, 127, 224], "pri": 5 },
+    { "id": "pluto", "name": "冥王星", "cat": "dwarf", "dist_au": 39.48, "rkm": 1188.3, "lon_deg": 238.93, "rgb": [201, 184, 168], "pri": 12 },
+    { "id": "eris", "name": "阋神星", "cat": "dwarf", "dist_au": 67.86, "rkm": 1163.0, "lon_deg": 35.0, "rgb": [208, 200, 224], "pri": 16 }
+  ],
+  "moons": [
+    { "name": "月球", "parent": "earth", "a_au": 0.0025696, "rkm": 1737.4, "ang_deg": 40.0, "rgb": [207, 207, 207] },
+    { "name": "木卫一", "parent": "jupiter", "a_au": 0.0028196, "rkm": 1821.6, "ang_deg": 130.0, "rgb": [232, 210, 122] },
+    { "name": "木卫二", "parent": "jupiter", "a_au": 0.004486, "rkm": 1560.8, "ang_deg": 220.0, "rgb": [216, 210, 196] },
+    { "name": "木卫三", "parent": "jupiter", "a_au": 0.0071552, "rkm": 2634.1, "ang_deg": 310.0, "rgb": [185, 176, 164] },
+    { "name": "木卫四", "parent": "jupiter", "a_au": 0.012585, "rkm": 2410.3, "ang_deg": 20.0, "rgb": [157, 150, 140] },
+    { "name": "土卫六", "parent": "saturn", "a_au": 0.0081677, "rkm": 2574.7, "ang_deg": 150.0, "rgb": [224, 176, 96] },
+    { "name": "海卫一", "parent": "neptune", "a_au": 0.0023714, "rkm": 1353.4, "ang_deg": 260.0, "rgb": [200, 216, 232] },
+    { "name": "卡戎", "parent": "pluto", "a_au": 0.000131, "rkm": 606.0, "ang_deg": 80.0, "rgb": [176, 176, 176] }
+  ],
+  "probes": [
+    { "name": "旅行者 1 号", "dist_au": 173.1, "ra_h": 17.217, "dec_deg": 12.42, "rgb": [255, 180, 84], "pri": 2, "note": "1 光日" },
+    { "name": "旅行者 2 号", "dist_au": 144.0, "ra_h": 19.92, "dec_deg": -55.0, "rgb": [255, 180, 84], "pri": 10, "note": "" },
+    { "name": "新视野号", "dist_au": 64.0, "ra_h": 19.0, "dec_deg": -21.0, "rgb": [255, 143, 107], "pri": 14, "note": "" }
+  ],
+  "stars": [
+    { "name": "比邻星", "d_ly": 4.2465, "ra_h": 14.4953, "dec_deg": -62.679, "rgb": [255, 176, 160], "pri": 2, "far": false },
+    { "name": "南门二 A/B", "d_ly": 4.344, "ra_h": 14.6601, "dec_deg": -60.834, "rgb": [255, 241, 201], "pri": 3, "far": false },
+    { "name": "巴纳德星", "d_ly": 5.963, "ra_h": 17.9634, "dec_deg": 4.693, "rgb": [255, 156, 138], "pri": 9, "far": false },
+    { "name": "沃尔夫 359", "d_ly": 7.856, "ra_h": 10.9412, "dec_deg": 7.015, "rgb": [255, 156, 138], "pri": 13, "far": false },
+    { "name": "拉兰德 21185", "d_ly": 8.307, "ra_h": 11.0556, "dec_deg": 35.97, "rgb": [255, 156, 138], "pri": 15, "far": false },
+    { "name": "天狼星", "d_ly": 8.6, "ra_h": 6.7525, "dec_deg": -16.716, "rgb": [219, 233, 255], "pri": 4, "far": false },
+    { "name": "波江座 ε", "d_ly": 10.47, "ra_h": 3.5489, "dec_deg": -9.458, "rgb": [255, 217, 168], "pri": 17, "far": false },
+    { "name": "南河三", "d_ly": 11.46, "ra_h": 7.6551, "dec_deg": 5.225, "rgb": [255, 244, 220], "pri": 6, "far": false },
+    { "name": "鲸鱼座 τ", "d_ly": 11.91, "ra_h": 1.7345, "dec_deg": -15.937, "rgb": [255, 233, 196], "pri": 18, "far": false },
+    { "name": "牛郎星", "d_ly": 16.73, "ra_h": 19.8464, "dec_deg": 8.868, "rgb": [234, 242, 255], "pri": 8, "far": false },
+    { "name": "织女星", "d_ly": 25.04, "ra_h": 18.6157, "dec_deg": 38.784, "rgb": [214, 230, 255], "pri": 7, "far": false },
+    { "name": "北落师门", "d_ly": 25.13, "ra_h": 22.9608, "dec_deg": -29.622, "rgb": [234, 242, 255], "pri": 11, "far": false },
+    { "name": "北河三", "d_ly": 33.78, "ra_h": 7.7553, "dec_deg": 28.026, "rgb": [255, 217, 168], "pri": 19, "far": false },
+    { "name": "大角星", "d_ly": 36.7, "ra_h": 14.2611, "dec_deg": 19.182, "rgb": [255, 201, 143], "pri": 10, "far": false },
+    { "name": "五车二", "d_ly": 42.9, "ra_h": 5.2782, "dec_deg": 45.998, "rgb": [255, 240, 200], "pri": 12, "far": false },
+    { "name": "昴星团", "d_ly": 444.0, "ra_h": 3.79, "dec_deg": 24.117, "rgb": [159, 196, 255], "pri": 5, "far": true },
+    { "name": "猎户座大星云", "d_ly": 1344.0, "ra_h": 5.5881, "dec_deg": -5.391, "rgb": [255, 159, 208], "pri": 6, "far": true },
+    { "name": "天津四", "d_ly": 2600.0, "ra_h": 20.6906, "dec_deg": 45.28, "rgb": [219, 233, 255], "pri": 8, "far": true },
+    { "name": "银河系中心", "d_ly": 26670.0, "ra_h": 17.7611, "dec_deg": -29.008, "rgb": [255, 210, 122], "pri": 4, "far": true }
+  ],
+  "zones": [
+    { "name": "柯伊伯带", "r0_au": 30.0, "r1_au": 50.0, "rgb": [120, 180, 255], "alpha": 26 },
+    { "name": "奥尔特云", "r0_au": 2000.0, "r1_au": 100000.0, "rgb": [190, 200, 230], "alpha": 16 }
+  ],
+  "shells": [
+    { "name": "终端激波", "r_au": 94.0, "rgb": [255, 180, 120] },
+    { "name": "日球层顶", "r_au": 120.0, "rgb": [255, 150, 90] }
+  ]
+}
