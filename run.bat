@@ -1,5 +1,5 @@
 @echo off
-rem fake star system - double-click to build & launch (release)
+rem fake star system - double-click to build & launch (debug)
 cd /d "%~dp0"
 
 if not exist "Cargo.toml" (
@@ -22,8 +22,8 @@ if not errorlevel 1 (
     exit /b 0
 )
 
-echo [info] building release ...
-cargo build --release
+echo [info] building debug ...
+cargo build
 if errorlevel 1 (
     echo [error] build failed. See messages above.
     pause
@@ -31,5 +31,5 @@ if errorlevel 1 (
 )
 
 rem launch detached so this console closes immediately
-start "" "%~dp0target\release\fake-star-system.exe"
+start "" "%~dp0target\debug\fake-star-system.exe"
 exit /b 0

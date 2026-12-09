@@ -8,7 +8,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod camera;
 mod draw;
+mod linalg;
+mod render3d;
 mod sky;
 mod world;
 
@@ -90,6 +93,8 @@ fn main() -> eframe::Result {
     install_panic_hook();
 
     let native_options = eframe::NativeOptions {
+        // 真 3D 管线依赖 wgpu 的 CallbackTrait（D4），显式锁死
+        renderer: eframe::Renderer::Wgpu,
         viewport: eframe::egui::ViewportBuilder::default()
             // 全屏、无标题栏、不可调整大小：只能打开或关闭
             .with_fullscreen(true)

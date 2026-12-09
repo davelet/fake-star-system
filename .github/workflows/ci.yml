@@ -1,0 +1,107 @@
+# 构建 + 质量门槛 + 发布物
+# - push / PR：fmt + clippy + test + 三平台 release 构建（上传 artifact）
+# - tag v*：额外创建 GitHub Release，挂上三平台二进制
+#
+# 注：本机 rust-toolchain.toml 固定 windows-gnu（PortableGit link.exe 蔽 MSVC），
+# CI 不受此限制，用 RUSTUP_TOOLCHAIN 覆盖为各平台官方稳定工具链。
+
+name: CI
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  quality:
+    name: fmt / clippy / test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable, override local windows-gnu pin)
+        run: rustup toolchain install stable --profile minimal -c clippy,rustfmt
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo fmt
+        run: cargo +stable fmt --all -- --check
+
+      - name: cargo clippy
+        run: cargo +stable clippy --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo +stable test
+
+  build:
+    name: build (${{ matrix.os }})
+    needs: quality
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rust: stable-x86_64-pc-windows-msvc
+            bin: target/release/fake-star-system.exe
+            asset: fake-star-system-windows-x86_64.exe
+          - os: ubuntu-latest
+            rust: stable
+            bin: target/release/fake-star-system
+            asset: fake-star-system-linux-x86_64
+          - os: macos-latest
+            rust: stable
+            bin: target/release/fake-star-system
+            asset: fake-star-system-macos-aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: rustup toolchain install ${{ matrix.rust }} --profile minimal
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.rust }}
+
+      - name: Build release
+        run: cargo +${{ matrix.rust }} build --release
+
+      - name: Stage artifact
+        shell: bash
+        run: |
+          cp "${{ matrix.bin }}" "${{ matrix.asset }}"
+          ls -la "${{ matrix.asset }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

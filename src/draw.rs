@@ -1,165 +1,46 @@
-//! 画布渲染：网格、区域带、轨道、天体、标签避让、比例尺。
+//! 3D 场景构建与屏幕叠加层。
 //!
-//! 大圆用自适应折线绘制（egui 内置圆在超大半径下会退化成多边形）。
+//! 职责边界：
+//! - [`build_scene`]：把 World + Camera + 显示开关组装成 [`SceneData`]（球体实例 + 线段），
+//!   顶点为相机相对坐标（NFR-10 精度链路）；
+//! - [`draw_scene`]：3D 回贴后再用 egui painter 画标签、亚像素标记、比例尺、提示。
+//! - 标签投影走 [`Camera::project`]（f64 全精度，不经 GPU）。
 
 use std::f64::consts::TAU;
 
-use eframe::egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
+use eframe::egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
 
+use crate::camera::{Camera, FOV_Y};
+use crate::linalg::Vec3;
+use crate::render3d::{self, SceneData};
 use crate::world::{C_AU_PER_S, LY_AU, World, fmt_dist, fmt_light, nice_step};
 
-const BG: Color32 = Color32::from_rgb(5, 7, 13);
 const FG: Color32 = Color32::from_rgb(232, 237, 247);
 const SUB: Color32 = Color32::from_rgb(147, 160, 184);
-const GRID: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 18);
 
+/// 视野等效 scale（px/AU）的定义域——与 2D 版一致，供 [`crate::sky::sky_spread`] 映射。
 pub const S_MIN: f64 = 1e-7;
 pub const S_MAX: f64 = 3e6;
 
-/* ============================ 视图变换 ============================ */
+/// 与母体屏幕分离小于该像素数时视为重合，标签与标记都不画。
+pub(crate) const MERGE_PX: f32 = 2.0;
 
-#[derive(Clone, Copy)]
-pub struct View {
-    /// 世界坐标中心（AU）
-    pub cx: f64,
-    pub cy: f64,
-    /// 像素 / AU
-    pub scale: f64,
-    pub target_scale: f64,
-    pub target_cx: f64,
-    pub target_cy: f64,
-    /// 缩放锚点：世界坐标 + 屏幕坐标
-    anchor: Option<(f64, f64, f32, f32)>,
-    /// 上一帧的画布矩形，供锚点缩放换算
-    last_rect: Option<Rect>,
+/// 黄道膜四边形半宽（AU）。shader 里径向淡出在 2000 AU 处归零，这里留边距防露硬边。
+const MEMBRANE_HALF_AU: f64 = 2400.0;
+
+/// `dist_au` 为到母体的距离（AU），`scale` 为像素/AU。
+/// 屏幕距离 < [`MERGE_PX`] 即视为重合；太阳本身（0）永不剔除。
+#[allow(dead_code)] // 供 tests 与后续 LOD 使用
+pub fn merged_with_parent(dist_au: f64, scale: f64) -> bool {
+    dist_au > 0.0 && dist_au * scale < f64::from(MERGE_PX)
 }
 
-impl Default for View {
-    fn default() -> Self {
-        Self {
-            cx: 0.0,
-            cy: 0.0,
-            scale: 1e-3,
-            target_scale: 1e-3,
-            target_cx: 0.0,
-            target_cy: 0.0,
-            anchor: None,
-            last_rect: None,
-        }
-    }
-}
-
-impl View {
-    pub fn screen_of(&self, wx: f64, wy: f64, rect: Rect) -> Pos2 {
-        let c = rect.center();
-        pos2(
-            (c.x as f64 + (wx - self.cx) * self.scale) as f32,
-            (c.y as f64 + (wy - self.cy) * self.scale) as f32,
-        )
-    }
-
-    pub fn zoom_at(&mut self, factor: f64, screen: Pos2, rect: Rect) {
-        let new_scale = (self.target_scale * factor).clamp(S_MIN, S_MAX);
-        let (wx, wy) = {
-            let c = rect.center();
-            (
-                self.cx + (screen.x as f64 - c.x as f64) / self.scale,
-                self.cy + (screen.y as f64 - c.y as f64) / self.scale,
-            )
-        };
-        self.target_scale = new_scale;
-        self.anchor = Some((wx, wy, screen.x, screen.y));
-    }
-
-    pub fn pan_by(&mut self, dx: f64, dy: f64) {
-        self.cx += dx;
-        self.cy += dy;
-        self.target_cx = self.cx;
-        self.target_cy = self.cy;
-        // 平移会把光标下的世界点一起带走，锚点跟着走；
-        // 直接清掉 anchor 会让「缩放 + 拖拽」同帧发生时画面跳一下。
-        if let Some((wx, wy, ax, ay)) = self.anchor {
-            self.anchor = Some((wx + dx, wy + dy, ax, ay));
-        }
-    }
-
-    pub fn fly_to(&mut self, cx: f64, cy: f64, scale: f64) {
-        self.target_cx = cx;
-        self.target_cy = cy;
-        self.target_scale = scale.clamp(S_MIN, S_MAX);
-        self.anchor = None;
-    }
-
-    /// 让 target 与太阳同框，并摆到「扣除右侧面板后的可视区」中心。
-    ///
-    /// `right_inset` 是被右侧面板吃掉的像素宽度（无面板传 0）；否则点列表里的
-    /// 天体时，目标正好落在列表面板底下。
-    pub fn focus_body(&mut self, wx: f64, wy: f64, rect: Rect, right_inset: f32) {
-        let d = (wx * wx + wy * wy).sqrt();
-        if d == 0.0 {
-            self.fly_to(0.0, 0.0, fit_radius(1.6, rect));
-            return;
-        }
-        let usable_w = (rect.width() - right_inset).max(rect.width() * 0.4);
-        let scale =
-            ((usable_w.min(rect.height()) as f64) / 2.0 * 0.8 / (d * 0.5)).clamp(S_MIN, S_MAX);
-        // 希望目标与太阳的中点出现在 safe_x 上；世界中心按这个反推，
-        // 右侧有面板时中心右移，内容整体左移让出位置。
-        let safe_x = rect.min.x + usable_w * 0.5;
-        let shift = (rect.center().x - safe_x) as f64 / scale;
-        self.target_cx = wx * 0.5 + shift;
-        self.target_cy = wy * 0.5;
-        self.target_scale = scale;
-        self.anchor = None;
-    }
-
-    pub fn smooth(&mut self, dt: f32) {
-        let k = 1.0 - (0.001f64).powf(dt.max(1e-4) as f64);
-        let ls = self.scale.ln();
-        let lt = self.target_scale.ln();
-        if (lt - ls).abs() > 1e-4 {
-            self.scale = (ls + (lt - ls) * k).exp();
-        } else {
-            self.scale = self.target_scale;
-        }
-        if let Some((wx, wy, ax, ay)) = self.anchor
-            && let Some(rect) = self.last_rect
-        {
-            let c = rect.center();
-            self.cx = wx - (ax as f64 - c.x as f64) / self.scale;
-            self.cy = wy - (ay as f64 - c.y as f64) / self.scale;
-            self.target_cx = self.cx;
-            self.target_cy = self.cy;
-            return;
-        }
-        self.cx += (self.target_cx - self.cx) * k;
-        self.cy += (self.target_cy - self.cy) * k;
-    }
-
-    /// 每帧记录画布矩形，供锚点缩放使用
-    pub fn note_rect(&mut self, rect: Rect) {
-        self.last_rect = Some(rect);
-    }
-
-    pub fn fit_radius(radius: f64, rect: Rect) -> f64 {
-        fit_radius(radius, rect)
-    }
-}
-
-fn fit_radius(radius: f64, rect: Rect) -> f64 {
-    ((rect.height().min(rect.width()) as f64) / 2.0 * 0.85 / radius.max(1e-12)).clamp(S_MIN, S_MAX)
-}
-
-/* ============================ 基础图元 ============================ */
+/* ============================ 图元辅助 ============================ */
 
 fn rgb(c: [u8; 3], a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], a)
 }
 
-/// 点是否可能落在画布内（`margin` 为容差，允许画在边界外一点）。
-///
-/// 用 `rect.min/max` 而不是 `rect.width()/height()`：画布矩形不一定从 (0,0) 开始，
-/// 之前那版把坐标和宽高混着比，矩形一旦有偏移剔除就失准。
 fn on_screen(p: Pos2, rect: Rect, margin: f32) -> bool {
     p.x >= rect.min.x - margin
         && p.x <= rect.max.x + margin
@@ -167,105 +48,29 @@ fn on_screen(p: Pos2, rect: Rect, margin: f32) -> bool {
         && p.y <= rect.max.y + margin
 }
 
-/// 与母体的屏幕分离小于该像素数时视为重合，标记与标签都不画。
-/// 与 `draw_orbits` 的轨道环剔除阈值一致：轨道缩成一点时，
-/// 天体再画就只剩堆在太阳上的一坨标签（远尺度下内行星尤其明显）。
-pub(crate) const MERGE_PX: f64 = 2.0;
-
-/// `dist_au` 为到母体（太阳或行星）的距离（AU）。太阳本身（0）永不剔除。
-pub(crate) fn merged_with_parent(dist_au: f64, scale: f64) -> bool {
-    dist_au > 0.0 && dist_au * scale < MERGE_PX
+/// 最小视觉半径（AU）：保证球体在屏幕上至少 `min_px` 像素（观赏模式用）。
+fn min_visual_radius_au(dist_cam: f64, height_px: f32, min_px: f64) -> f64 {
+    let half = (FOV_Y * 0.5).tan() * dist_cam.max(1e-30);
+    min_px / (height_px as f64 * 0.5).max(1.0) * half
 }
 
-/// 自适应折线画圆（只画落在 clip 内的弧段）
-pub fn draw_ring(painter: &Painter, center: Pos2, r: f64, clip: Rect, stroke: Stroke) {
-    if !r.is_finite() || r < 0.5 {
-        return;
-    }
-    let r32 = r as f32;
-    let bbox = Rect::from_min_max(
-        pos2(center.x - r32, center.y - r32),
-        pos2(center.x + r32, center.y + r32),
-    );
-    if !clip.intersects(bbox) {
-        return;
-    }
-
-    // 粗扫 720 个角度找可见段，再在每段内按误差 0.5px 细分
-    let expand = clip.expand(3.0);
-    const COARSE: usize = 720;
-    let mut run: Vec<Pos2> = Vec::new();
-    let coarse_pts: Vec<Pos2> = (0..=COARSE)
-        .map(|i| {
-            let a = i as f64 / COARSE as f64 * TAU;
-            pos2(
-                (center.x as f64 + r * a.cos()) as f32,
-                (center.y as f64 + r * a.sin()) as f32,
-            )
-        })
-        .collect();
-
-    let dtheta = (8.0 * 0.5 / r).sqrt().min(TAU / 48.0);
-    for i in 0..COARSE {
-        let p0 = coarse_pts[i];
-        let p1 = coarse_pts[i + 1];
-        let visible = expand.contains(p0) || expand.contains(p1);
-        if !visible {
-            if run.len() >= 2 {
-                painter.add(Shape::line(std::mem::take(&mut run), stroke));
-            } else {
-                run.clear();
-            }
-            continue;
-        }
-        // 细分这一段
-        let a0 = i as f64 / COARSE as f64 * TAU;
-        let steps = ((TAU / COARSE as f64) / dtheta).ceil().max(1.0) as usize;
-        for s in 0..=steps {
-            let a = a0 + s as f64 / steps as f64 * (TAU / COARSE as f64);
-            let p = pos2(
-                (center.x as f64 + r * a.cos()) as f32,
-                (center.y as f64 + r * a.sin()) as f32,
-            );
-            if run.last().is_none_or(|last| *last != p) {
-                run.push(p);
-            }
-        }
-    }
-    if run.len() >= 2 {
-        painter.add(Shape::line(run, stroke));
-    }
+/// 真实大小模式下亚像素标记的半径（px）。
+///
+/// 记尺寸按真实半径单调映射（以太阳为满标），保证「太阳 > 木星 > 地球 > 谷神星」
+/// 的大小次序不被反转——否则固定的 2.4px 标记会让地球看起来比太阳还大。
+pub(crate) fn true_mark_px(r_true_au: f64) -> f32 {
+    const SUN_R_AU: f64 = 695_700.0 / crate::world::AU_KM;
+    let t = (r_true_au / SUN_R_AU).clamp(0.0, 1.0).sqrt() as f32;
+    0.5 + 1.9 * t // 0.5 ~ 2.4 px
 }
 
-/// 环带填充：用若干四边形拼出
-fn fill_annulus(painter: &Painter, center: Pos2, r0: f64, r1: f64, color: Color32, clip: Rect) {
-    if !r1.is_finite() || r1 <= r0 || r1 < 1.0 {
-        return;
-    }
-    let r1_32 = r1 as f32;
-    let bbox = Rect::from_min_max(
-        pos2(center.x - r1_32, center.y - r1_32),
-        pos2(center.x + r1_32, center.y + r1_32),
-    );
-    if !clip.intersects(bbox) {
-        return;
-    }
-    let n = 180usize;
-    for i in 0..n {
-        let a0 = i as f64 / n as f64 * TAU;
-        let a1 = (i + 1) as f64 / n as f64 * TAU;
-        let p = |r: f64, a: f64| {
-            pos2(
-                (center.x as f64 + r * a.cos()) as f32,
-                (center.y as f64 + r * a.sin()) as f32,
-            )
-        };
-        let pts = vec![p(r0, a0), p(r1, a0), p(r1, a1), p(r0, a1)];
-        let quad = Rect::from_points(&pts);
-        if !clip.intersects(quad) {
-            continue;
-        }
-        painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+/// 屏幕等效 scale（px/AU），给星空亮度呼吸用。
+fn equivalent_scale(camera: &Camera, rect: Rect) -> f64 {
+    let au_px = camera.au_per_px(&rect);
+    if au_px > 0.0 && au_px.is_finite() {
+        (1.0 / au_px).clamp(S_MIN, S_MAX)
+    } else {
+        S_MIN
     }
 }
 
@@ -280,7 +85,6 @@ impl LabelPlacer {
         Self { placed: Vec::new() }
     }
 
-    /// lines: (文字, 字号, 颜色)
     fn place(
         &mut self,
         painter: &Painter,
@@ -342,13 +146,17 @@ impl LabelPlacer {
     }
 }
 
-/* ============================ 主绘制 ============================ */
+/* ============================ 显示开关 ============================ */
 
 pub struct Scene {
     pub show_sky: bool,
+    /// 轨道椭圆线（默认关闭：真实位置由开普勒星历给出，轨道线按需求只留开关）
     pub show_orbits: bool,
     pub show_labels: bool,
     pub show_moons: bool,
+    /// 黄道膜（默认开启）：几乎透明的黄道平面，穿越时有薄纱感
+    pub show_membrane: bool,
+    /// 观赏模式开关（D1 默认关 = 真实大小）。false 时给亚像素天体加最小视觉尺寸。
     pub true_size: bool,
     pub light_on: bool,
     pub light_t: f64,
@@ -358,9 +166,10 @@ impl Default for Scene {
     fn default() -> Self {
         Self {
             show_sky: true,
-            show_orbits: true,
+            show_orbits: false,
             show_labels: true,
             show_moons: true,
+            show_membrane: true,
             true_size: true,
             light_on: false,
             light_t: 0.0,
@@ -368,43 +177,288 @@ impl Default for Scene {
     }
 }
 
-pub fn draw_scene(painter: &Painter, view: &View, scene: &Scene, world: &World, rect: Rect) {
-    painter.rect_filled(rect, 0u8, BG);
+/* ============================ 3D 场景构建 ============================ */
+
+/// 把世界数据组装成一帧的 GPU 场景。`pixels_per_point` 为 egui 的 DPI 缩放。
+pub fn build_scene(
+    camera: &Camera,
+    scene: &Scene,
+    world: &World,
+    rect: Rect,
+    pixels_per_point: f32,
+) -> SceneData {
+    let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    let w_px = (rect.width() as f64 * ppp as f64).round().max(1.0) as u32;
+    let h_px = (rect.height() as f64 * ppp as f64).round().max(1.0) as u32;
+    let aspect = rect.width() as f64 / rect.height().max(1.0) as f64;
+    let view_proj = camera.view_proj_local(aspect);
+    let mut sd = SceneData::new(view_proj, camera.eye(), w_px, h_px);
+    sd.ambient = 0.12;
+    // 兜底方向；实际着色由 shader 按天体位置指向太阳计算
+    sd.light_dir = Vec3::new(1.0, 0.0, 0.0);
+
+    let height_pts = rect.height().max(1.0);
+
+    // ---- 天球装饰星（亮度呼吸，位置固定在方向球上）----
     if scene.show_sky {
-        crate::sky::SKY.draw(painter, rect, crate::sky::sky_spread(view.scale));
+        let spread = crate::sky::sky_spread(equivalent_scale(camera, rect));
+        let sky_dist = camera.dist * 1e5;
+        for s in &crate::sky::SKY.stars {
+            let dir = Vec3::new(
+                f64::from(s.dir[0]),
+                f64::from(s.dir[1]),
+                f64::from(s.dir[2]),
+            );
+            let rel = dir * sky_dist;
+            // 角半径约 0.5~2.4 px，折算成世界半径
+            let r_au = sky_dist * f64::from(s.r) * 0.0007;
+            let alpha_boost = (f64::from(spread)).clamp(0.5, 1.5) as f32;
+            let a = (f32::from(s.alpha) * alpha_boost).clamp(1.0, 255.0) as u8;
+            let rgb_c = [
+                s.rgb[0],
+                s.rgb[1],
+                (s.rgb[2] as f32 * alpha_boost).clamp(0.0, 255.0) as u8,
+            ];
+            sd.push_sphere_rel(rel.to_f32(), r_au, rgb_c, 1.0);
+            let _ = a;
+        }
     }
 
-    draw_grid(painter, view, rect);
-    draw_zones(painter, view, rect);
-    if scene.show_orbits {
-        draw_orbits(painter, view, world, scene, rect);
-    }
+    // ---- 太阳 ----
+    let sun = world.body("sun");
+    let sun_r_true = sun.rkm / crate::world::AU_KM;
+    let sun_r = if scene.true_size {
+        sun_r_true
+    } else {
+        // 观赏模式：太阳与行星同样享受最小视觉尺寸，避免远视角下消失
+        let dist_cam = camera.eye().length();
+        sun_r_true.max(min_visual_radius_au(dist_cam, height_pts, 2.5))
+    };
+    sd.push_sphere(Vec3::ZERO, sun_r, sun.rgb, 1.0);
 
-    let mut placer = LabelPlacer::new();
-
-    // 天体
+    // ---- 行星 / 矮行星 ----
     for b in &world.bodies {
-        let p = view.screen_of(b.x, b.y, rect);
-        if !on_screen(p, rect, 60.0) || merged_with_parent(b.dist, view.scale) {
+        if b.id == "sun" {
             continue;
         }
-        let r_true = b.rkm / crate::world::AU_KM * view.scale;
-        let color = rgb(b.rgb, 255);
-        let drawn_r = if scene.true_size && r_true >= 0.9 {
-            painter.circle_filled(p, r_true as f32, color);
-            if b.id == "saturn" {
-                let rr = r_true as f32 * 2.25;
-                painter.add(Shape::closed_line(
-                    ellipse_points(p, rr, rr * 0.42, 96),
-                    Stroke::new((r_true as f32 * 0.22).max(1.0), rgb(b.rgb, 140)),
-                ));
-            }
-            r_true as f32
+        let pos = b.pos();
+        let dist_cam = pos.distance(camera.eye());
+        let r_true = b.rkm / crate::world::AU_KM;
+        let r_vis = if scene.true_size {
+            r_true
         } else {
-            painter.circle_filled(p, 3.0, color);
-            painter.circle_stroke(p, 6.0, Stroke::new(1.0, rgb(b.rgb, 90)));
-            6.0
+            r_true.max(min_visual_radius_au(dist_cam, height_pts, 2.5))
         };
+        sd.push_sphere(pos, r_vis, b.rgb, 0.0);
+
+        // 土星环：赤道面上两圈线（R1 简化为黄道面偏移，轴倾角视觉近似）
+        if b.rings {
+            let ring_r = r_true * 2.25;
+            let segs = 64;
+            for (mul, alpha) in [(1.0f64, 0.55f32), (0.72f64, 0.4f32)] {
+                let mut pts = Vec::with_capacity(segs + 1);
+                for i in 0..=segs {
+                    let a = i as f64 / segs as f64 * TAU;
+                    let local = Vec3::new(ring_r * mul * a.cos(), ring_r * mul * a.sin(), 0.0);
+                    pts.push(pos + local);
+                }
+                sd.push_polyline(&pts, b.rgb, alpha);
+            }
+        }
+    }
+
+    // ---- 轨道椭圆 ----
+    if scene.show_orbits {
+        let days = crate::world::now_days();
+        let orbit_alpha = 0.18f32;
+        for b in &world.bodies {
+            if b.id == "sun" {
+                continue;
+            }
+            // 屏幕角尺寸太小就不画，避免缩成一坨
+            let r_px = orbit_px_radius(b.dist, camera, rect);
+            if !(1.5..=40_000.0).contains(&r_px) {
+                continue;
+            }
+            if let Some(elem) = b.elem {
+                let pts = elem.sample_orbit(128, days);
+                sd.push_polyline(&pts, b.rgb, orbit_alpha);
+            } else {
+                // 无六根数退回正圆（数据缺省语义）
+                let segs = 96;
+                let mut pts = Vec::with_capacity(segs + 1);
+                for i in 0..=segs {
+                    let a = i as f64 / segs as f64 * TAU;
+                    pts.push(Vec3::new(b.dist * a.cos(), b.dist * a.sin(), 0.0));
+                }
+                sd.push_polyline(&pts, b.rgb, orbit_alpha);
+            }
+        }
+    }
+
+    // ---- 卫星 ----
+    if scene.show_moons {
+        for m in &world.moons {
+            let parent = world.body(m.parent);
+            let pos = m.pos();
+            let dist_cam = pos.distance(camera.eye());
+            let r_true = m.rkm / crate::world::AU_KM;
+            let r_vis = if scene.true_size {
+                r_true
+            } else {
+                r_true.max(min_visual_radius_au(dist_cam, height_pts, 1.8))
+            };
+            sd.push_sphere(pos, r_vis, m.rgb, 0.0);
+
+            // 卫星轨道
+            if scene.show_orbits {
+                let r_px = orbit_px_radius(m.a, camera, rect);
+                if (1.5..=40_000.0).contains(&r_px)
+                    && let Some(elem) = m.elem
+                {
+                    let days = crate::world::now_days();
+                    let pts: Vec<Vec3> = elem
+                        .sample_orbit(64, days)
+                        .into_iter()
+                        .map(|p| p + parent.pos())
+                        .collect();
+                    sd.push_polyline(&pts, m.rgb, 0.13);
+                }
+            }
+        }
+    }
+
+    // ---- 探测器（小球，标记主要靠标签）----
+    for pr in &world.probes {
+        let pos = pr.pos();
+        let dist_cam = pos.distance(camera.eye());
+        let r = min_visual_radius_au(dist_cam, height_pts, 1.2).max(1e-8);
+        sd.push_sphere(pos, r, pr.rgb, 0.35);
+    }
+
+    // ---- 恒星（真实距离，自发光）----
+    for s in &world.stars {
+        let pos = s.pos();
+        let dist_cam = pos.distance(camera.eye());
+        let r = min_visual_radius_au(dist_cam, height_pts, if s.far { 2.2 } else { 1.6 });
+        sd.push_sphere(pos, r, s.rgb, 0.85);
+    }
+
+    // ---- 黄道膜：几乎透明的黄道平面 ----
+    if scene.show_membrane {
+        sd.push_membrane(MEMBRANE_HALF_AU);
+    }
+
+    // ---- 光速演示：黄道面扩散圆 ----
+    if scene.light_on {
+        let r = scene.light_t * C_AU_PER_S;
+        if r.is_finite() && r > 0.0 {
+            let r_px = orbit_px_radius(r, camera, rect);
+            if r_px < 80_000.0 {
+                push_circle_z0(&mut sd, r, 128, [255, 220, 140], 0.75);
+            }
+        }
+    }
+
+    sd
+}
+
+/// 轨道/圆环在屏幕上的近似半径（px），用于 LOD 剔除。
+fn orbit_px_radius(r_au: f64, camera: &Camera, rect: Rect) -> f64 {
+    r_au / camera.au_per_px(&rect)
+}
+
+enum CirclePlane {
+    Xy,
+}
+
+fn push_circle_z0(sd: &mut SceneData, r: f64, segs: usize, rgb: [u8; 3], alpha: f32) {
+    push_circle_plane(sd, r, segs, rgb, alpha, CirclePlane::Xy);
+}
+
+fn push_circle_plane(
+    sd: &mut SceneData,
+    r: f64,
+    segs: usize,
+    rgb: [u8; 3],
+    alpha: f32,
+    plane: CirclePlane,
+) {
+    if !r.is_finite() || r <= 0.0 {
+        return;
+    }
+    let mut pts = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let a = i as f64 / segs as f64 * TAU;
+        let (x, y) = (r * a.cos(), r * a.sin());
+        let p = match plane {
+            CirclePlane::Xy => Vec3::new(x, y, 0.0),
+        };
+        pts.push(p);
+    }
+    sd.push_polyline(&pts, rgb, alpha);
+}
+
+/* ============================ 屏幕叠加层 ============================ */
+
+/// 主入口：3D 回贴 + 标签/标记/提示。
+pub fn draw_scene(painter: &Painter, camera: &Camera, scene: &Scene, world: &World, rect: Rect) {
+    let ppp = painter.ctx().pixels_per_point();
+    let sd = build_scene(camera, scene, world, rect, ppp);
+    render3d::paint_scene(painter, rect, sd);
+    draw_overlays(painter, camera, scene, world, rect);
+}
+
+fn draw_overlays(painter: &Painter, camera: &Camera, scene: &Scene, world: &World, rect: Rect) {
+    let mut placer = LabelPlacer::new();
+    let height_pts = rect.height().max(1.0);
+
+    // ---- 天体 ----
+    let sun_p = camera.project(Vec3::ZERO, &rect);
+    for b in &world.bodies {
+        let pos = b.pos();
+        let Some(p) = camera.project(pos, &rect) else {
+            continue;
+        };
+        if !on_screen(p, rect, 60.0) {
+            continue;
+        }
+        // 与太阳屏幕重合时省略标记/标签（2px 规则）
+        if b.dist > 0.0
+            && let Some(sp) = sun_p
+            && p.distance(sp) < MERGE_PX
+        {
+            continue;
+        }
+
+        let dist_cam = pos.distance(camera.eye());
+        let r_true = b.rkm / crate::world::AU_KM;
+        let r_vis = if scene.true_size {
+            r_true
+        } else {
+            r_true.max(min_visual_radius_au(dist_cam, height_pts, 2.5))
+        };
+        let r_px = render3d::unit_sphere_radius_px(r_vis, dist_cam, f64::from(height_pts));
+
+        // 亚像素：画屏幕标记，否则 3D 球已可见。
+        // 真实大小模式下标记尺寸按真实半径单调映射，不得反转大小次序。
+        if r_px < 1.0 {
+            if scene.true_size {
+                let mark = true_mark_px(r_true);
+                painter.circle_filled(p, mark, rgb(b.rgb, 255));
+            } else {
+                let mark = 2.4f32;
+                painter.circle_filled(p, mark, rgb(b.rgb, 255));
+                painter.circle_stroke(p, mark + 2.5, Stroke::new(1.0, rgb(b.rgb, 80)));
+            }
+        } else if !scene.true_size {
+            // 观赏模式：描边强调
+            painter.circle_stroke(p, r_px as f32 + 1.5, Stroke::new(1.0, rgb(b.rgb, 70)));
+        }
 
         if !scene.show_labels {
             continue;
@@ -417,7 +471,7 @@ pub fn draw_scene(painter: &Painter, view: &View, scene: &Scene, world: &World, 
         } else {
             fmt_dist(b.dist)
         };
-        if b.rkm / crate::world::AU_KM * view.scale >= 1.2 {
+        if r_px >= 6.0 {
             sub.push_str(&format!(
                 " · ⌀ {} km",
                 crate::world::group_thousands((b.rkm * 2.0).round() as u64)
@@ -428,29 +482,48 @@ pub fn draw_scene(painter: &Painter, view: &View, scene: &Scene, world: &World, 
             painter,
             p,
             &[(b.name, 12.0, FG), (sub2, 11.0, SUB)],
-            drawn_r.max(6.0) + 7.0,
+            r_px.max(6.0) as f32 + 7.0,
             b.pri,
             rect,
         );
     }
 
-    // 卫星
+    // ---- 卫星 ----
     if scene.show_moons {
         for m in &world.moons {
-            let p = view.screen_of(m.x, m.y, rect);
-            if !on_screen(p, rect, 40.0) || merged_with_parent(m.a, view.scale) {
+            let pos = m.pos();
+            let Some(p) = camera.project(pos, &rect) else {
+                continue;
+            };
+            if !on_screen(p, rect, 40.0) {
                 continue;
             }
-            let r_true = m.rkm / crate::world::AU_KM * view.scale;
-            let color = rgb(m.rgb, 255);
-            let drawn_r = if scene.true_size && r_true >= 0.9 {
-                painter.circle_filled(p, r_true as f32, color);
-                r_true as f32
+            // 与母星屏幕重合
+            let parent = world.body(m.parent);
+            if let Some(pp) = camera.project(parent.pos(), &rect)
+                && p.distance(pp) < MERGE_PX
+            {
+                continue;
+            }
+
+            let dist_cam = pos.distance(camera.eye());
+            let r_true = m.rkm / crate::world::AU_KM;
+            let r_vis = if scene.true_size {
+                r_true
             } else {
-                painter.circle_filled(p, 2.0, color);
-                painter.circle_stroke(p, 4.0, Stroke::new(1.0, rgb(m.rgb, 80)));
-                4.0
+                r_true.max(min_visual_radius_au(dist_cam, height_pts, 1.8))
             };
+            let r_px = render3d::unit_sphere_radius_px(r_vis, dist_cam, f64::from(height_pts));
+            if r_px < 1.0 {
+                if scene.true_size {
+                    let mark = true_mark_px(r_true);
+                    painter.circle_filled(p, mark, rgb(m.rgb, 255));
+                } else {
+                    painter.circle_filled(p, 1.8, rgb(m.rgb, 255));
+                    painter.circle_stroke(p, 4.0, Stroke::new(1.0, rgb(m.rgb, 70)));
+                }
+            }
+
             if !scene.show_labels {
                 continue;
             }
@@ -463,19 +536,28 @@ pub fn draw_scene(painter: &Painter, view: &View, scene: &Scene, world: &World, 
                 painter,
                 p,
                 &[(m.name, 12.0, FG), (sub2, 11.0, SUB)],
-                drawn_r.max(4.0) + 6.0,
+                r_px.max(4.0) as f32 + 6.0,
                 30,
                 rect,
             );
         }
     }
 
-    // 探测器
+    // ---- 探测器 ----
     for pr in &world.probes {
-        let p = view.screen_of(pr.x, pr.y, rect);
-        if !on_screen(p, rect, 30.0) || merged_with_parent(pr.dist, view.scale) {
+        let pos = pr.pos();
+        let Some(p) = camera.project(pos, &rect) else {
+            continue;
+        };
+        if !on_screen(p, rect, 30.0) {
             continue;
         }
+        if let Some(sp) = sun_p
+            && p.distance(sp) < MERGE_PX
+        {
+            continue;
+        }
+        // 三角标记（朝上）
         let color = rgb(pr.rgb, 255);
         let tri = vec![
             pos2(p.x, p.y - 5.0),
@@ -502,21 +584,22 @@ pub fn draw_scene(painter: &Painter, view: &View, scene: &Scene, world: &World, 
         );
     }
 
-    // 恒星
+    // ---- 恒星 ----
     for s in &world.stars {
-        let p = view.screen_of(s.x, s.y, rect);
+        let pos = s.pos();
+        let Some(p) = camera.project(pos, &rect) else {
+            continue;
+        };
         if !on_screen(p, rect, 30.0) {
             continue;
         }
-        let color = rgb(s.rgb, 255);
-        let sz = if s.far { 4.0 } else { 3.0 };
-        painter.circle_filled(p, sz, color);
+        let sz = if s.far { 4.0f32 } else { 3.0f32 };
+        painter.circle_filled(p, sz, rgb(s.rgb, 255));
         painter.circle_stroke(p, sz + 4.0, Stroke::new(1.0, rgb(s.rgb, 76)));
         if !scene.show_labels {
             continue;
         }
-        let lat = s.lat_deg;
-        let sub = format!("{} 光年（黄纬 {:+.0}°）", s.d_ly, lat);
+        let sub = format!("{} 光年（黄纬 {:+.0}°）", s.d_ly, s.lat_deg);
         let sub2: &str = &sub;
         placer.place(
             painter,
@@ -528,112 +611,43 @@ pub fn draw_scene(painter: &Painter, view: &View, scene: &Scene, world: &World, 
         );
     }
 
-    // 光速演示
-    if scene.light_on {
-        let r = scene.light_t * C_AU_PER_S * view.scale;
-        if r.is_finite() && r > 0.5 && r < 60_000.0 {
-            draw_ring(
-                painter,
-                view.screen_of(0.0, 0.0, rect),
-                r,
-                rect,
-                Stroke::new(1.5, Color32::from_rgb(255, 220, 140)),
-            );
-        }
+    // ---- 区域带 / 壳层标签（圈线已由黄道膜取代，只留文字锚点）----
+    for z in crate::world::zones() {
+        ring_label(camera, painter, rect, (z.r0 + z.r1) * 0.5, z.name);
+    }
+    for sh in crate::world::shells() {
+        ring_label(camera, painter, rect, sh.r, sh.name);
     }
 
-    // 行星区缩成一点时的提示
-    if 30.07 * view.scale < 6.0 {
-        let p = view.screen_of(0.0, 0.0, rect);
+    // ---- 行星区缩成一点时的提示 ----
+    let au_px = camera.au_per_px(&rect);
+    if 30.07 / au_px < 6.0
+        && let Some(p) = camera.project(Vec3::ZERO, &rect)
+    {
         painter.text(
             pos2(p.x + 14.0, p.y + 18.0),
             Align2::LEFT_CENTER,
-            "← 八大行星的轨道全部在这一个点里",
+            "← 八大行星全部缩在这一个点里",
             FontId::proportional(11.0),
             SUB,
         );
     }
 }
 
-fn ellipse_points(center: Pos2, rx: f32, ry: f32, n: usize) -> Vec<Pos2> {
-    (0..n)
-        .map(|i| {
-            let a = i as f32 / n as f32 * std::f32::consts::TAU;
-            pos2(center.x + rx * a.cos(), center.y + ry * a.sin())
-        })
-        .collect()
-}
-
-fn draw_grid(painter: &Painter, view: &View, rect: Rect) {
-    let center = view.screen_of(0.0, 0.0, rect);
-    let step = nice_step(70.0 / view.scale);
-    let max_r = (rect.width().hypot(rect.height()) as f64) * 0.75 / view.scale;
-    let d0 = step.log10().floor() as i32;
-    let mut items = Vec::new();
-    for d in d0..=d0 + 14 {
-        for m in [1.0, 2.0, 5.0] {
-            let v = m * 10f64.powi(d);
-            if v >= step * 0.999 && v <= max_r {
-                items.push(v);
-            }
-        }
-        if 10f64.powi(d + 1) > max_r {
-            break;
-        }
-    }
-    for v in items {
-        let r = v * view.scale;
-        if r < 3.0 {
-            continue;
-        }
-        draw_ring(painter, center, r, rect, Stroke::new(1.0, GRID));
-        let ly = center.y - r as f32;
-        if ly > rect.min.y + 8.0 && ly < rect.max.y - 8.0 {
-            painter.text(
-                pos2(center.x, ly - 2.0),
-                Align2::CENTER_BOTTOM,
-                fmt_dist(v),
-                FontId::proportional(11.0),
-                Color32::from_rgba_unmultiplied(160, 175, 200, 190),
-            );
-        }
-    }
-}
-
-fn draw_zones(painter: &Painter, view: &View, rect: Rect) {
-    let center = view.screen_of(0.0, 0.0, rect);
-    for z in crate::world::zones() {
-        let r0 = z.r0 * view.scale;
-        let r1 = z.r1 * view.scale;
-        if r1 < 2.0 {
-            continue;
-        }
-        fill_annulus(painter, center, r0, r1.min(2e7), rgb(z.rgb, z.alpha), rect);
-        let dash = Stroke::new(1.0, rgb(z.rgb, 115));
-        draw_ring(painter, center, r0, rect, dash);
-        draw_ring(painter, center, r1.min(2e7), rect, dash);
-        ring_label(painter, view, rect, z.r0, &format!("{} 内缘", z.name));
-        ring_label(painter, view, rect, z.r1, &format!("{} 外缘", z.name));
-    }
-    for sh in crate::world::shells() {
-        let st = Stroke::new(1.2, rgb(sh.rgb, 180));
-        draw_ring(painter, center, sh.r * view.scale, rect, st);
-        ring_label(painter, view, rect, sh.r, sh.name);
-    }
-}
-
-fn ring_label(painter: &Painter, view: &View, rect: Rect, r_au: f64, text: &str) {
-    let r = r_au * view.scale;
-    if !(46.0..=20_000.0).contains(&r) {
+fn ring_label(camera: &Camera, painter: &Painter, rect: Rect, r_au: f64, text: &str) {
+    let r_px = orbit_px_radius(r_au, camera, rect);
+    if !(46.0..=20_000.0).contains(&r_px) {
         return;
     }
-    let c = view.screen_of(0.0, 0.0, rect);
-    let y = c.y + r as f32;
-    if y < rect.min.y + 10.0 || y > rect.max.y - 10.0 {
+    // 标签放在黄道面上 +Y 方向的环缘
+    let Some(p) = camera.project(Vec3::new(0.0, r_au, 0.0), &rect) else {
+        return;
+    };
+    if p.y < rect.min.y + 10.0 || p.y > rect.max.y - 10.0 {
         return;
     }
     painter.text(
-        pos2(c.x, y + 3.0),
+        pos2(p.x, p.y + 3.0),
         Align2::CENTER_TOP,
         text,
         FontId::proportional(11.0),
@@ -641,44 +655,14 @@ fn ring_label(painter: &Painter, view: &View, rect: Rect, r_au: f64, text: &str)
     );
 }
 
-fn draw_orbits(painter: &Painter, view: &View, world: &World, scene: &Scene, rect: Rect) {
-    let center = view.screen_of(0.0, 0.0, rect);
-    let st = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 41));
-    for b in &world.bodies {
-        if b.dist == 0.0 {
-            continue;
-        }
-        let r = b.dist * view.scale;
-        if !(2.0..=60_000.0).contains(&r) {
-            continue;
-        }
-        draw_ring(painter, center, r, rect, st);
-    }
-    if !scene.show_moons {
-        return;
-    }
-    let st2 = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 33));
-    for m in &world.moons {
-        let r = m.a * view.scale;
-        if !(3.0..=60_000.0).contains(&r) {
-            continue;
-        }
-        let parent = world.body(m.parent);
-        draw_ring(
-            painter,
-            view.screen_of(parent.x, parent.y, rect),
-            r,
-            rect,
-            st2,
-        );
-    }
-}
+/* ============================ 比例尺 / 读数 ============================ */
 
-/// 比例尺：`y0` 为横线所在的 y（由调用方按面板实际位置决定，避免被浮动面板压住）。
-pub fn draw_scale_bar(painter: &Painter, view: &View, rect: Rect, y0: f32) {
-    let target = 130.0 / view.scale;
+/// 比例尺：`y0` 为横线所在的 y。
+pub fn draw_scale_bar(painter: &Painter, camera: &Camera, rect: Rect, y0: f32) {
+    let au_px = camera.au_per_px(&rect);
+    let target = 130.0 * au_px;
     let len = nice_step(target);
-    let px = (len * view.scale) as f32;
+    let px = (len / au_px) as f32;
     if !(20.0..=rect.width() * 0.9).contains(&px) {
         return;
     }
@@ -698,8 +682,7 @@ pub fn draw_scale_bar(painter: &Painter, view: &View, rect: Rect, y0: f32) {
     );
 }
 
-/// 比例尺标签。主单位来自 `world::dist`；只有主单位不是光年时，
-/// 才在括号里补一个换算（光年 / 光行时），否则会印出「31.6 光年（32 光年）」。
+/// 比例尺标签。主单位来自 `world::dist`；只有主单位不是光年时，才补换算。
 pub(crate) fn scale_bar_label(len: f64) -> String {
     let main = crate::world::dist(len);
     if main.is_ly() {
@@ -726,8 +709,8 @@ pub struct Readout {
     pub light_edge: f64,
 }
 
-pub fn readout(view: &View, rect: Rect) -> Readout {
-    let px = 1.0 / view.scale;
+pub fn readout(camera: &Camera, rect: Rect) -> Readout {
+    let px = camera.au_per_px(&rect);
     Readout {
         px_au: px,
         half_au: (rect.width() as f64 / 2.0) * px,
@@ -766,3 +749,7 @@ pub fn light_reached(world: &World, light_t: f64) -> String {
         .collect::<Vec<_>>()
         .join("、")
 }
+
+// keep egui::Shape import used
+#[allow(unused_imports)]
+use eframe::egui::Shape;

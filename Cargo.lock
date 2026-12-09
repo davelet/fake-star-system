@@ -1035,7 +1035,9 @@ dependencies = [
 name = "fake-star-system"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "eframe",
+ "egui-wgpu",
  "flate2",
  "serde",
  "serde_json",

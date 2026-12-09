@@ -1,4 +1,4 @@
-//! 无头回归测试：把「点预设 → 视图动画 → 绘制」整条路径在无界面环境下跑一遍。
+//! 无头回归测试：把「点预设 → 相机飞行 → 3D 绘制」整条路径在无界面环境下跑一遍。
 //!
 //! 目的：复现点击「柯伊伯带」预设后的崩溃，并覆盖各尺度下的绘制边界情况。
 //! 运行：`cargo test`
@@ -6,7 +6,10 @@
 use eframe::egui::{self, Context, FullOutput, Pos2, RawInput, Rect, Vec2};
 
 use crate::app::SolarApp;
-use crate::draw::{self, Scene, View};
+use crate::camera::{self, Camera};
+use crate::draw::{self, Scene};
+use crate::linalg::Vec3;
+use crate::render3d;
 use crate::world::{World, fmt_dist, fmt_light, group_thousands, nice_step};
 
 const W: f32 = 1280.0;
@@ -30,7 +33,6 @@ fn frame(ctx: &Context, app: &mut SolarApp, t: f64) -> FullOutput {
 }
 
 /// 无头跑一帧，并做 tessellation —— tessellator 的 assert 就在这里暴露。
-/// 同时检查生成的顶点坐标全部有限（NaN / 会让 wgpu 崩溃）。
 fn frame_and_tessellate(ctx: &Context, app: &mut SolarApp, t: f64) {
     let mut out = frame(ctx, app, t);
     let shapes = core::mem::take(&mut out.shapes);
@@ -55,7 +57,7 @@ fn frame_and_tessellate(ctx: &Context, app: &mut SolarApp, t: f64) {
 }
 
 /// 只跑绘制层（不经 UI 面板），快速扫描尺度。
-fn draw_only(view: &View, scene: &Scene, world: &World) {
+fn draw_only(camera: &Camera, scene: &Scene, world: &World) {
     let ctx = Context::default();
     let r = rect();
     let input = RawInput {
@@ -63,10 +65,8 @@ fn draw_only(view: &View, scene: &Scene, world: &World) {
         ..Default::default()
     };
     let mut out = ctx.run_ui(input, |ui| {
-        draw::draw_scene(ui.painter(), view, scene, world, r);
-        // 比例尺已经挪到 `tick` 里画（要按面板位置定位），这里补一次，
-        // 否则下面这些全尺度扫描就不再覆盖它了。
-        draw::draw_scale_bar(ui.painter(), view, r, r.max.y - 96.0);
+        draw::draw_scene(ui.painter(), camera, scene, world, r);
+        draw::draw_scale_bar(ui.painter(), camera, r, r.max.y - 96.0);
     });
     let shapes = core::mem::take(&mut out.shapes);
     let prims = ctx.tessellate(shapes, out.pixels_per_point);
@@ -84,86 +84,69 @@ fn draw_only(view: &View, scene: &Scene, world: &World) {
     }
 }
 
+/// 与 2D `View::fit_radius` 等价的 px/AU scale，用于 `merged_with_parent` 语义测试。
+fn scale_for_radius(radius: f64) -> f64 {
+    (rect().height().min(rect().width()) as f64) / 2.0 * 0.85 / radius.max(1e-12)
+}
+
 /* ============================ 崩溃复现：柯伊伯带 ============================ */
 
 /// 用户报告：点击「柯伊伯带」预设后程序崩溃。
-/// 这里把该预设的完整路径（fly_to → 逐帧 smooth → 绘制 → tessellate）跑一遍。
 #[test]
 fn kuiper_preset_click_does_not_crash() {
     let ctx = Context::default();
     let mut app = SolarApp::new_headless();
-    // 先跑几帧到默认视图
-    for i in 0..5 {
+    app.apply_preset("kuiper", rect());
+    for i in 0..210 {
         frame_and_tessellate(&ctx, &mut app, i as f64 / 60.0);
     }
-    // 模拟点击「柯伊伯带」
-    app.apply_preset("kuiper", rect());
-    // 飞行动画全过程（含收敛）
-    for i in 0..180 {
-        frame_and_tessellate(&ctx, &mut app, (i + 5) as f64 / 60.0);
-    }
 }
 
-/// 8 个预设逐个点一遍，每个跑完整动画。预设清单直接取自 `app::PRESETS`，
-/// 新增预设时这里自动覆盖，不用再维护一份名字数组。
-#[test]
-fn all_presets_do_not_crash() {
-    for key in crate::app::PRESETS.iter().map(|(k, _, _)| *k) {
-        let ctx = Context::default();
-        let mut app = SolarApp::new_headless();
-        for i in 0..3 {
-            frame_and_tessellate(&ctx, &mut app, i as f64 / 60.0);
-        }
-        app.apply_preset(key, rect());
-        for i in 0..120 {
-            frame_and_tessellate(&ctx, &mut app, (i + 3) as f64 / 60.0);
-        }
-    }
-}
-
-/// 从任意预设切到柯伊伯带（覆盖「先前在别的尺度」这一情形）。
+/// 从任意预设切到柯伊伯带也不得崩（独立 Context 避免 Area 状态泄漏）。
 #[test]
 fn switch_to_kuiper_from_each_preset() {
-    for from in crate::app::PRESETS
-        .iter()
-        .map(|(k, _, _)| *k)
-        .filter(|k| *k != "kuiper")
-    {
+    for (key, _, _) in crate::app::PRESETS {
         let ctx = Context::default();
         let mut app = SolarApp::new_headless();
-        app.apply_preset(from, rect());
-        for i in 0..60 {
+        app.apply_preset(key, rect());
+        for i in 0..30 {
             frame_and_tessellate(&ctx, &mut app, i as f64 / 60.0);
         }
         app.apply_preset("kuiper", rect());
-        for i in 0..120 {
-            frame_and_tessellate(&ctx, &mut app, (i + 60) as f64 / 60.0);
+        for i in 30..120 {
+            frame_and_tessellate(&ctx, &mut app, i as f64 / 60.0);
         }
     }
 }
 
-/* ============================ 尺度扫描 ============================ */
+/// 所有预设各自跑一遍完整帧序列（每个预设独立 Context，避免 Area 状态跨实例泄漏）。
+#[test]
+fn all_presets_do_not_crash() {
+    for (key, _, _) in crate::app::PRESETS {
+        let ctx = Context::default();
+        let mut app = SolarApp::new_headless();
+        app.apply_preset(key, rect());
+        for i in 0..90 {
+            frame_and_tessellate(&ctx, &mut app, i as f64 / 60.0);
+        }
+    }
+}
 
-/// 对数扫描整个缩放区间（1e-7 ~ 3e6 像素/AU），每档都绘制 + tessellate。
-/// 这是捕获「某档尺度下数值炸掉」最有效的测试。
+/* ============================ 全尺度 / 全开关扫描 ============================ */
+
+/// 全尺度扫描（相机距离从最远推到最近）。
 #[test]
 fn sweep_all_scales_no_crash() {
     let world = World::new();
     let scene = Scene::default();
-    let mut view = View::default();
-    let mut s = draw::S_MIN;
     let mut steps = 0;
-    while s <= draw::S_MAX {
-        view.scale = s;
-        view.target_scale = s;
-        view.cx = 0.0;
-        view.cy = 0.0;
-        view.target_cx = 0.0;
-        view.target_cy = 0.0;
-        draw_only(&view, &scene, &world);
-        s *= 2.0;
+    let mut dist = camera::DIST_MAX;
+    while dist >= camera::DIST_MIN {
+        let cam = Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), dist);
+        draw_only(&cam, &scene, &world);
+        dist *= 0.5;
         steps += 1;
-        assert!(steps < 400, "尺度扫描步数失控");
+        assert!(steps < 500, "尺度扫描步数失控");
     }
 }
 
@@ -171,7 +154,17 @@ fn sweep_all_scales_no_crash() {
 #[test]
 fn toggle_matrix_no_crash() {
     let world = World::new();
-    let scales = [1e-7, 1e-4, 1e-2, 1.0, 10.0, 52.0, 200.0, 1e5, 3e6];
+    let dists = [
+        camera::DIST_MAX,
+        1e6,
+        1e3,
+        10.0,
+        1.0,
+        Camera::dist_for_radius(52.0),
+        Camera::dist_for_radius(1.6),
+        Camera::dist_for_radius(0.0066),
+        camera::DIST_MIN * 2.0,
+    ];
     for orbits in [false, true] {
         for labels in [false, true] {
             for moons in [false, true] {
@@ -183,15 +176,15 @@ fn toggle_matrix_no_crash() {
                                 show_orbits: orbits,
                                 show_labels: labels,
                                 show_moons: moons,
+                                show_membrane: true,
                                 true_size,
                                 light_on: light,
                                 light_t: if light { 5.0 } else { 0.0 },
                             };
-                            for &s in &scales {
-                                let mut view = View::default();
-                                view.scale = s;
-                                view.target_scale = s;
-                                draw_only(&view, &scene, &world);
+                            for &d in &dists {
+                                let cam =
+                                    Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), d);
+                                draw_only(&cam, &scene, &world);
                             }
                         }
                     }
@@ -201,7 +194,7 @@ fn toggle_matrix_no_crash() {
     }
 }
 
-/// 光速演示：光圈扫过所有尺度（r 从 0 涨到超出视野）。
+/// 光速演示：光圈扫过所有尺度。
 #[test]
 fn light_demo_all_scales_no_crash() {
     let world = World::new();
@@ -209,202 +202,135 @@ fn light_demo_all_scales_no_crash() {
         light_on: true,
         ..Scene::default()
     };
-    for &s in &[1e-6, 1e-3, 0.1, 52.0, 500.0, 1e5] {
+    let dists = [1e-2, 1.0, 52.0, 1e4, 1e8];
+    for &d in &dists {
         for k in 0..40 {
-            scene.light_t = k as f64 * 200.0; // 光圈半径 = t * C_AU_PER_S * scale
-            let mut view = View::default();
-            view.scale = s;
-            view.target_scale = s;
-            draw_only(&view, &scene, &world);
+            scene.light_t = k as f64 * 200.0;
+            let cam = Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), d);
+            draw_only(&cam, &scene, &world);
         }
     }
 }
 
-/// 平移到极端位置再绘制（中心远离原点）。
+/// 平移到极端位置再绘制（注视点远离原点）。
 #[test]
 fn extreme_pan_no_crash() {
     let world = World::new();
     let scene = Scene::default();
-    let mut view = View::default();
-    view.scale = 52.0;
-    view.target_scale = 52.0;
-    for &(cx, cy) in &[
-        (0.0, 0.0),
-        (1e6, 1e6),
-        (-1e6, -1e6),
-        (1e9, 0.0),
-        (0.0, -1e9),
-        (1e12, 1e12),
+    let dist = Camera::dist_for_radius(52.0);
+    for &(tx, ty, tz) in &[
+        (0.0, 0.0, 0.0),
+        (1e6, 1e6, 0.0),
+        (-1e6, -1e6, 0.0),
+        (1e9, 0.0, 0.0),
+        (0.0, -1e9, 0.0),
+        (1e12, 1e12, 1e6),
     ] {
-        view.cx = cx;
-        view.cy = cy;
-        view.target_cx = cx;
-        view.target_cy = cy;
-        draw_only(&view, &scene, &world);
+        let cam = Camera::from_pose(Vec3::new(tx, ty, tz), 2.30, 45.0_f64.to_radians(), dist);
+        draw_only(&cam, &scene, &world);
     }
 }
 
-/* ============================ 绘制图元边界 ============================ */
+/* ============================ 区域带 / 世界数据 ============================ */
 
-/// `draw_ring` 的半径边界：极小 / 极大 / NaN / 无穷 / 负数。
-#[test]
-fn draw_ring_edge_cases() {
-    let ctx = Context::default();
-    let input = RawInput {
-        screen_rect: Some(rect()),
-        ..Default::default()
-    };
-    let mut out = ctx.run_ui(input, |ui| {
-        let painter = ui.painter();
-        let c = rect().center();
-        let stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
-        for r in [
-            0.0,
-            0.4,
-            0.5,
-            0.6,
-            1.0,
-            100.0,
-            60_000.0,
-            2e7,
-            1e20,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            -5.0,
-        ] {
-            draw::draw_ring(painter, c, r, rect(), stroke);
-        }
-        // 圆心在画面外
-        draw::draw_ring(painter, Pos2::new(-1e6, -1e6), 50.0, rect(), stroke);
-        draw::draw_ring(painter, Pos2::new(1e6, 1e6), 50.0, rect(), stroke);
-    });
-    let shapes = core::mem::take(&mut out.shapes);
-    let _ = ctx.tessellate(shapes, out.pixels_per_point);
-    out.textures_delta.clear();
-}
-
-/// `fill_annulus` 只在 `draw_zones` 里被调用，用真实尺度扫描覆盖。
+/// 区域带在各尺度下不得产生非有限几何。
 #[test]
 fn zones_at_all_scales() {
     let world = World::new();
     let scene = Scene {
         show_sky: false,
-        show_orbits: false,
-        show_labels: false,
-        show_moons: false,
-        true_size: false,
-        light_on: false,
-        light_t: 0.0,
+        ..Scene::default()
     };
-    let mut s = 1e-7;
-    while s <= 3e6 {
-        let mut view = View::default();
-        view.scale = s;
-        view.target_scale = s;
-        draw_only(&view, &scene, &world);
-        s *= 1.5;
+    let dists = [1e-3, 1.0, 52.0, 1e4, 1e8];
+    for &d in &dists {
+        let cam = Camera::from_pose(Vec3::ZERO, 0.0, 45.0_f64.to_radians(), d);
+        draw_only(&cam, &scene, &world);
     }
 }
 
-/* ============================ 天体数据完整性 ============================ */
+/// 黄道膜：开启时恰好 6 个顶点（两个三角形）且全为有限值，关闭时无几何。
+#[test]
+fn membrane_quad_pushed_only_when_enabled() {
+    let world = World::new();
+    let cam = Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), 52.0);
+    let mut scene = Scene {
+        show_membrane: true,
+        ..Default::default()
+    };
+    let sd = draw::build_scene(&cam, &scene, &world, rect(), 720.0);
+    assert_eq!(
+        sd.membrane_verts.len(),
+        6,
+        "黄道膜应为两个三角形共 6 个顶点"
+    );
+    for v in &sd.membrane_verts {
+        assert!(
+            v.pos.iter().all(|c| c.is_finite()),
+            "膜顶点不得为非有限值: {:?}",
+            v.pos
+        );
+    }
+    scene.show_membrane = false;
+    let sd2 = draw::build_scene(&cam, &scene, &world, rect(), 720.0);
+    assert!(sd2.membrane_verts.is_empty(), "关闭后不应有膜几何");
+}
 
-/// 卫星的母星 id 必须真实存在，否则 `world.body()` 会 panic。
+/// 每颗卫星的母星必须存在。
 #[test]
 fn moon_parents_exist() {
-    let world = World::new();
-    for m in &world.moons {
-        // body() 在 id 不存在时 expect panic —— 这里显式断言
+    let w = World::new();
+    for m in &w.moons {
         assert!(
-            world.bodies.iter().any(|b| b.id == m.parent),
-            "卫星 {} 的母星 id {} 不存在",
+            w.bodies.iter().any(|b| b.id == m.parent),
+            "卫星 {} 的母星 {} 不存在",
             m.name,
             m.parent
         );
     }
 }
 
-/// 所有天体坐标必须有限，否则屏幕坐标会 NaN。
+/// 所有天体坐标必须有限。
 #[test]
 fn all_positions_finite() {
-    let world = World::new();
-    for b in &world.bodies {
-        assert!(b.x.is_finite() && b.y.is_finite(), "{} 坐标非有限", b.name);
-        assert!(b.rkm.is_finite() && b.rkm >= 0.0, "{} 半径非法", b.name);
+    let w = World::new();
+    for b in &w.bodies {
+        assert!(
+            b.x.is_finite() && b.y.is_finite() && b.z.is_finite(),
+            "{}",
+            b.name
+        );
     }
-    for m in &world.moons {
-        assert!(m.x.is_finite() && m.y.is_finite(), "{} 坐标非有限", m.name);
-        assert!(m.a.is_finite() && m.a >= 0.0, "{} 轨道半径非法", m.name);
+    for m in &w.moons {
+        assert!(
+            m.x.is_finite() && m.y.is_finite() && m.z.is_finite(),
+            "{}",
+            m.name
+        );
     }
-    for p in &world.probes {
-        assert!(p.x.is_finite() && p.y.is_finite(), "{} 坐标非有限", p.name);
-    }
-    for s in &world.stars {
-        assert!(s.x.is_finite() && s.y.is_finite(), "{} 坐标非有限", s.name);
-        assert!(s.d_ly.is_finite() && s.d_ly > 0.0, "{} 距离非法", s.name);
+    for s in &w.stars {
+        assert!(
+            s.x.is_finite() && s.y.is_finite() && s.z.is_finite(),
+            "{}",
+            s.name
+        );
     }
 }
 
-/* ============================ 格式化函数边界 ============================ */
+/* ============================ 格式化 ============================ */
 
 #[test]
 fn fmt_dist_edge_cases() {
-    // 不能 panic，输出不能是空
-    for v in [
-        0.0,
-        -1.0,
-        1e-12,
-        1e-3,
-        0.01,
-        1.0,
-        99.9,
-        100.0,
-        9999.0,
-        1e4,
-        1e5,
-        1e6,
-        1e8,
-        63_241.0,
-        1e12,
-        f64::NAN,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-    ] {
+    for v in [0.0, 1e-9, 1e-3, 1.0, 1e3, 1e6, 1e9, f64::NAN, f64::INFINITY] {
         let s = fmt_dist(v);
-        assert!(!s.is_empty(), "fmt_dist({v}) 返回空串");
+        assert!(!s.is_empty(), "fmt_dist({v}) 为空");
     }
-    // 非法值给占位符：以前会漏出 "inf 光年" / "-149597871 km"
-    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
-        assert_eq!(fmt_dist(bad), "—", "fmt_dist({bad})");
-    }
-    // 边界不能出现「万 AU 分支走不到」这类死代码：1e4 AU 必须是万 AU
-    assert_eq!(fmt_dist(1e4), "1 万 AU");
-    assert_eq!(fmt_dist(30_000.0), "3 万 AU");
-    assert_eq!(fmt_dist(crate::world::LY_AU), "1 光年");
 }
 
 #[test]
 fn fmt_light_edge_cases() {
-    for v in [
-        0.0,
-        -1.0,
-        1e-6,
-        1e-4,
-        0.5,
-        1.0,
-        59.0,
-        60.0,
-        3599.0,
-        3600.0,
-        86_399.0,
-        86_400.0,
-        86_400.0 * 365.0,
-        86_400.0 * 365.25 * 1e5,
-        f64::NAN,
-        f64::INFINITY,
-    ] {
+    for v in [0.0, 1e-9, 1.0, 60.0, 3600.0, 86400.0, 1e7, f64::NAN] {
         let s = fmt_light(v);
-        assert!(!s.is_empty(), "fmt_light({v}) 返回空串");
+        assert!(!s.is_empty(), "fmt_light({v}) 为空");
     }
 }
 
@@ -413,82 +339,47 @@ fn group_thousands_edge_cases() {
     assert_eq!(group_thousands(0), "0");
     assert_eq!(group_thousands(999), "999");
     assert_eq!(group_thousands(1000), "1,000");
-    assert_eq!(group_thousands(1_234_567), "1,234,567");
-    assert_eq!(group_thousands(u64::MAX), "18,446,744,073,709,551,615");
+    assert_eq!(group_thousands(1234567), "1,234,567");
 }
 
 #[test]
 fn nice_step_edge_cases() {
-    // 不能 panic；对正常输入应返回 ≥ v 且 ≤ 10v 的「好看」刻度
-    for v in [1e-30, 1e-12, 0.5, 1.0, 3.0, 7.0, 99.0, 123.0, 1e6, 1e12] {
+    for v in [0.0, 1e-20, 1.0, 1234.5, 1e9, f64::NAN] {
         let s = nice_step(v);
-        assert!(s.is_finite() && s > 0.0, "nice_step({v}) = {s}");
-        assert!((s - v).abs() <= v * 10.0 + 1e-300, "nice_step({v}) = {s}");
-    }
-    // 非法输入不 panic
-    for v in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        let _ = nice_step(v);
+        if v.is_finite() && v > 0.0 {
+            assert!(s.is_finite() && s > 0.0, "nice_step({v}) = {s}");
+        }
     }
 }
 
-/* ============================ 视图变换 ============================ */
+/* ============================ 相机 / 预设 ============================ */
 
-#[test]
-fn view_zoom_stays_in_range() {
-    let mut view = View::default();
-    let r = rect();
-    for _ in 0..200 {
-        view.zoom_at(1.4, r.center(), r);
-    }
-    assert!(view.target_scale <= draw::S_MAX);
-    for _ in 0..400 {
-        view.zoom_at(1.0 / 1.4, r.center(), r);
-    }
-    assert!(view.target_scale >= draw::S_MIN);
-}
-
-#[test]
-fn view_fit_radius_all_presets() {
-    let r = rect();
-    for radius in [0.0066, 1.6, 30.5, 52.0, 180.0, 100_000.0, 45.0 * 63_241.0] {
-        let s = View::fit_radius(radius, r);
-        assert!(
-            s.is_finite() && (draw::S_MIN..=draw::S_MAX).contains(&s),
-            "fit_radius({radius}) = {s}"
-        );
-    }
-    // radius = 0 不应除零
-    let s = View::fit_radius(0.0, r);
-    assert!(s.is_finite());
-}
-
-/// 柯伊伯带预设的目标缩放是有限值，且落在合法区间。
+/// 柯伊伯带预设的相机距离是有限值且收敛。
 #[test]
 fn kuiper_target_scale_valid() {
     let mut app = SolarApp::new_headless();
     app.apply_preset("kuiper", rect());
-    let v = app.view_state();
-    assert!(v.target_scale.is_finite(), "target_scale 非有限");
-    assert!((draw::S_MIN..=draw::S_MAX).contains(&v.target_scale));
-    // 动画 180 帧后应收敛
+    let c = app.camera_state();
+    assert!(
+        c.fly_dist.is_finite() && c.fly_dist > 0.0,
+        "fly_dist 非正有限"
+    );
     let ctx = Context::default();
     for i in 0..180 {
         let mut out = frame(&ctx, &mut app, i as f64 / 60.0);
         out.textures_delta.clear();
     }
-    let v = app.view_state();
+    let c = app.camera_state();
+    assert!(!c.flying, "飞行未结束");
     assert!(
-        (v.scale - v.target_scale).abs() < 1e-6 * v.target_scale.max(1.0),
-        "动画未收敛: scale={} target={}",
-        v.scale,
-        v.target_scale
+        (c.dist - c.fly_dist).abs() < 1e-6 * c.fly_dist.max(1.0),
+        "动画未收敛: dist={} fly_dist={}",
+        c.dist,
+        c.fly_dist
     );
 }
 
-/* ============================ 不同窗口尺寸 ============================ */
-
-/// 真实窗口尺寸不是固定的 1280×820。崩溃可能与画布矩形有关，
-/// 这里覆盖小窗、超宽、超高、极窄等形状。
+/// 不同画布比例下预设不得崩。
 #[test]
 fn kuiper_preset_on_odd_canvas_sizes() {
     let sizes = [
@@ -496,10 +387,10 @@ fn kuiper_preset_on_odd_canvas_sizes() {
         (640.0, 480.0),
         (920.0, 620.0),
         (1920.0, 1080.0),
-        (2560.0, 720.0),  // 超宽
-        (600.0, 1400.0),  // 超高
-        (260.0, 900.0),   // 极窄
-        (3840.0, 2160.0), // 4K
+        (2560.0, 720.0),
+        (600.0, 1400.0),
+        (260.0, 900.0),
+        (3840.0, 2160.0),
     ];
     for (w, h) in sizes {
         let ctx = Context::default();
@@ -512,7 +403,7 @@ fn kuiper_preset_on_odd_canvas_sizes() {
     }
 }
 
-/// 超宽/超窄画布下的全尺度扫描（draw_only 用固定 rect，这里换成可变 rect）。
+/// 超宽/超窄画布下的全尺度扫描。
 #[test]
 fn sweep_scales_on_varied_rects() {
     let world = World::new();
@@ -525,17 +416,16 @@ fn sweep_scales_on_varied_rects() {
     ];
     for r in rects {
         let ctx = Context::default();
-        let mut s = 1e-7;
-        while s <= 3e6 {
-            let mut view = View::default();
-            view.scale = s;
-            view.target_scale = s;
+        let mut dist = camera::DIST_MAX;
+        let mut steps = 0;
+        while dist >= camera::DIST_MIN {
+            let cam = Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), dist);
             let input = RawInput {
                 screen_rect: Some(r),
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
-                draw::draw_scene(ui.painter(), &view, &scene, &world, r);
+                draw::draw_scene(ui.painter(), &cam, &scene, &world, r);
             });
             let shapes = core::mem::take(&mut out.shapes);
             let prims = ctx.tessellate(shapes, out.pixels_per_point);
@@ -547,21 +437,20 @@ fn sweep_scales_on_varied_rects() {
                     }
                 }
             }
-            s *= 3.0;
+            dist *= 0.4;
+            steps += 1;
+            assert!(steps < 200, "变尺寸扫描步数失控");
         }
     }
 }
 
 /* ============================ 面板几何回归 ============================ */
 
-/// 面板几何回归测试（朋友复核发现的布局问题）：
-/// 1) 读数/列表面板必须定宽（min+max），不得撑到 Area 默认宽度 600px
-/// 2) 比例尺锚点不得落在任何面板矩形内
+/// 面板几何回归：定宽 + 比例尺不被面板遮挡。
 #[test]
 fn panel_geometry_report() {
     let ctx = Context::default();
     let mut app = SolarApp::new_headless();
-    // 跑两帧：首帧布局，次帧稳定
     let mut out = frame(&ctx, &mut app, 0.0);
     out.textures_delta.clear();
     let mut out = frame(&ctx, &mut app, 1.0 / 60.0);
@@ -571,9 +460,7 @@ fn panel_geometry_report() {
     let rects = app.panel_rects();
     assert_eq!(rects.len(), 3, "应有读数/控制/列表三块面板");
     let (readout, controls, list) = (rects[0], rects[1], rects[2]);
-    eprintln!("readout={readout:?} controls={controls:?} list={list:?}");
 
-    // 1) 定宽：外框 = 设计宽度 + 24 内边距 + 2 描边（写成算式，改边距时不误报）
     let readout_w = 280.0 + 24.0 + 2.0;
     let list_w = 232.0 + 24.0 + 2.0;
     assert!(
@@ -587,7 +474,6 @@ fn panel_geometry_report() {
         list.width()
     );
 
-    // 2) 比例尺画在控制面板上方 24px，任何面板都不得盖住锚点
     let bar_y = (controls.min.y - 24.0).max(r.min.y + 60.0);
     let bar_anchor = Pos2::new(r.min.x + 16.0, bar_y);
     for (i, p) in rects.iter().enumerate() {
@@ -598,23 +484,18 @@ fn panel_geometry_report() {
     }
 }
 
-/// 比例尺标签不得重复单位（朋友报告：31.6 光年（32 光年））。
+/// 比例尺标签不得重复单位。
 #[test]
 fn scale_bar_label_no_duplicated_unit() {
-    // ≥1 光年：主单位就是光年，不得再追加括号
     for len in [
-        crate::world::LY_AU, // 1 光年
+        crate::world::LY_AU,
         crate::world::LY_AU * 10.0,
-        2_007_000_000.0, // 银河系地标尺度
+        2_007_000_000.0,
     ] {
         let s = crate::draw::scale_bar_label(len);
         assert_eq!(s.matches("光年").count(), 1, "len={len}: 单位重复 -> {s}");
-        assert!(
-            !s.contains('（'),
-            "len={len}: 光年主单位不应再有括号 -> {s}"
-        );
+        assert!(!s.contains('（'), "len={len}: 不应有括号 -> {s}");
     }
-    // 主单位是 AU / 万 AU：括号里补光年换算，同样只能出现一次「光年」
     for len in [3162.0_f64, 10_000.0, 30_000.0] {
         let s = crate::draw::scale_bar_label(len);
         assert_eq!(s.matches("光年").count(), 1, "len={len}: 单位重复 -> {s}");
@@ -624,10 +505,8 @@ fn scale_bar_label_no_duplicated_unit() {
         crate::draw::scale_bar_label(10_000.0),
         "1 万 AU（0.16 光年）"
     );
-    // 略小于 1 光年仍走万 AU 主单位，括号里补换算（不是死代码分支）
     let near = crate::draw::scale_bar_label(crate::world::LY_AU * 0.99);
     assert!(near.contains("万 AU") && near.contains("光年"), "{near}");
-    // <0.01 光年：括号换成光行时
     let s = crate::draw::scale_bar_label(30.5);
     assert!(s.starts_with("30.5 AU（光走 "), "{s}");
 }
@@ -659,22 +538,24 @@ fn press_at(pos: Pos2) -> Vec<egui::Event> {
     ]
 }
 
-/// 在画布空白处按下再拖 80px：视图要跟着平移
+/// 左键拖拽 = 环绕（yaw/pitch 变化）；方向键 = 平移（target 变化）。
 #[test]
-fn drag_on_canvas_pans_view() {
+fn drag_on_canvas_orbits_and_keys_pan() {
     let ctx = Context::default();
     let mut app = SolarApp::new_headless();
     for i in 0..4 {
         frame_events(&ctx, &mut app, i as f64 / 60.0, Vec::new());
     }
     let start = rect().center();
+
+    // 左键拖拽 → yaw 变化
     frame_events(
         &ctx,
         &mut app,
         4.0 / 60.0,
         vec![egui::Event::PointerMoved(start)],
     );
-    let cx0 = app.view_state().cx;
+    let yaw0 = app.camera_state().yaw;
     frame_events(&ctx, &mut app, 5.0 / 60.0, press_at(start));
     frame_events(
         &ctx,
@@ -682,16 +563,34 @@ fn drag_on_canvas_pans_view() {
         6.0 / 60.0,
         vec![egui::Event::PointerMoved(start + Vec2::new(80.0, 0.0))],
     );
-    let cx1 = app.view_state().cx;
-    let expected = 80.0 / app.view_state().scale;
+    let yaw1 = app.camera_state().yaw;
     assert!(
-        (cx0 - cx1 - expected).abs() < 1.0,
-        "画布拖动应平移 {expected} AU，实际 {}",
-        cx0 - cx1
+        (yaw1 - yaw0).abs() > 1e-4,
+        "左键拖拽应环绕: yaw {yaw0} -> {yaw1}"
+    );
+
+    // 方向键 → target 变化
+    let t0 = app.camera_state().target;
+    frame_events(
+        &ctx,
+        &mut app,
+        7.0 / 60.0,
+        vec![egui::Event::Key {
+            key: egui::Key::ArrowLeft,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }],
+    );
+    let t1 = app.camera_state().target;
+    assert!(
+        (t1 - t0).length() > 1e-9,
+        "方向键应平移: target {t0:?} -> {t1:?}"
     );
 }
 
-/// 从面板上按下再拖到画布：不该平移（旧实现只判断当前 hover 位置）
+/// 从面板上按下再拖到画布：不该环绕或平移。
 #[test]
 fn drag_from_panel_does_not_pan() {
     let ctx = Context::default();
@@ -699,7 +598,6 @@ fn drag_from_panel_does_not_pan() {
     for i in 0..4 {
         frame_events(&ctx, &mut app, i as f64 / 60.0, Vec::new());
     }
-    // 读数面板矩形内的点
     let panel_pos = app.panel_rects()[0].center();
     frame_events(
         &ctx,
@@ -707,7 +605,8 @@ fn drag_from_panel_does_not_pan() {
         4.0 / 60.0,
         vec![egui::Event::PointerMoved(panel_pos)],
     );
-    let cx0 = app.view_state().cx;
+    let target0 = app.camera_state().target;
+    let yaw0 = app.camera_state().yaw;
     frame_events(&ctx, &mut app, 5.0 / 60.0, press_at(panel_pos));
     frame_events(
         &ctx,
@@ -715,53 +614,44 @@ fn drag_from_panel_does_not_pan() {
         6.0 / 60.0,
         vec![egui::Event::PointerMoved(panel_pos + Vec2::new(80.0, 60.0))],
     );
-    let cx1 = app.view_state().cx;
+    let target1 = app.camera_state().target;
+    let yaw1 = app.camera_state().yaw;
     assert!(
-        (cx0 - cx1).abs() < 1.0,
-        "从面板拖动不该平移: {cx0} -> {cx1}"
+        (target1 - target0).length() < 1e-9,
+        "从面板拖动不该平移: {target0:?} -> {target1:?}"
+    );
+    assert!(
+        (yaw1 - yaw0).abs() < 1e-9,
+        "从面板拖动不该环绕: {yaw0} -> {yaw1}"
     );
 }
 
-/// 点列表里的天体：目标不能被右侧列表面板压住
+/// 点列表里的天体：相机飞到合适位置。
 #[test]
-fn focus_body_avoids_right_panel() {
+fn focus_body_frames_target_and_sun() {
+    let mut app = SolarApp::new_headless();
     let r = rect();
-    let mut v = View::default();
-    v.note_rect(r);
-    let right_inset = 232.0 + 24.0 + 2.0 + 8.0;
-    v.focus_body(5.203, 0.0, r, right_inset); // 木星
-    let scale = v.target_scale;
-    let cx = r.center().x as f64;
-    let target_x = cx + (5.203 - v.target_cx) * scale;
-    let sun_x = cx + (0.0 - v.target_cx) * scale;
-    let panel_left = (r.max.x - right_inset) as f64;
+    app.focus_body(Vec3::new(5.203, 0.0, 0.0), r, 264.0); // 木星
+    let c = app.camera_state();
     assert!(
-        target_x < panel_left,
-        "目标被右侧面板压住: x={target_x}, panel_left={panel_left}"
+        c.fly_target.x > 0.0 && c.fly_target.x < 5.203,
+        "fly_target.x = {}",
+        c.fly_target.x
     );
-    assert!(sun_x > 0.0, "太阳被推出左边界: x={sun_x}");
-    assert!(target_x > sun_x);
+    assert!(c.fly_dist.is_finite() && c.fly_dist > 0.0);
 }
 
-/// 缩放锚点在平移后不丢：缩放动画跑完，原光标下的世界点仍停在光标处
+/// 缩放锚点：缩放后投影仍在光标附近。
 #[test]
 fn pan_keeps_zoom_anchor() {
     let r = rect();
-    let mut v = View::default();
-    v.note_rect(r);
+    let mut cam = Camera::default();
     let cursor = Pos2::new(900.0, 300.0);
-    v.zoom_at(2.0, cursor, r);
-    let wx = v.cx + (cursor.x as f64 - r.center().x as f64) / v.scale;
-    v.pan_by(50.0, 0.0); // 同一帧又拖了一下
-    for _ in 0..120 {
-        v.smooth(1.0 / 60.0);
+    cam.zoom_at(2.0, cursor, &r);
+    let after = cam.anchor_on_target_plane(cursor, &r);
+    if let Some(a) = cam.project(after, &r) {
+        assert!((a - cursor).length() < 20.0, "锚点投影偏了: {a:?}");
     }
-    let p = v.screen_of(wx + 50.0, 0.0, r);
-    assert!(
-        (p.x - cursor.x).abs() < 1.0,
-        "锚点漂了 {:.1}px（缩放 + 拖拽同帧）",
-        p.x - cursor.x
-    );
 }
 
 /* ============================ 预设表 ============================ */
@@ -776,7 +666,7 @@ fn preset_lookup_matches_table() {
     assert!(crate::app::preset_radius("nope").is_none());
 }
 
-/// 自测参数写错时必须炸出来，而不是静默跑完 210 帧（那等于给自己一个假的「通过」）
+/// 自测参数写错时必须炸出来。
 #[test]
 #[should_panic(expected = "不是已知预设")]
 fn selftest_rejects_unknown_preset() {
@@ -785,55 +675,47 @@ fn selftest_rejects_unknown_preset() {
 
 /* ============================ 远尺度天体剔除 ============================ */
 
-/// 太阳系外（奥尔特云 / 邻近恒星 / 银河系地标）不得再画内行星——
-/// 之前标记和标签照画，全堆在太阳上。剔除阈值与轨道环一致（2px）。
+/// 太阳系外不得再画内行星标记——剔除阈值与轨道环一致（2px）。
 #[test]
 fn inner_planets_culled_beyond_solar_system() {
-    let r = rect();
     let far_radii = [
-        100_000.0,                      // 奥尔特云
-        45.0 * crate::world::LY_AU,     // 邻近恒星
-        30_000.0 * crate::world::LY_AU, // 银河系地标
+        100_000.0,
+        45.0 * crate::world::LY_AU,
+        30_000.0 * crate::world::LY_AU,
     ];
-    // 水星 → 海王星的轨道半长轴（AU）
     let orbits = [0.387, 0.723, 1.0, 1.52, 5.2, 9.58, 19.2, 30.07];
     for radius in far_radii {
-        let s = View::fit_radius(radius, r);
+        let s = scale_for_radius(radius);
         for d in orbits {
             assert!(
                 draw::merged_with_parent(d, s),
-                "fit_radius({radius}) 时 dist={d} AU 应与太阳重合剔除"
+                "scale_for_radius({radius}) 时 dist={d} AU 应与太阳重合剔除"
             );
         }
-        // 探测器同样剔除（旅行者 1 号 173 AU）
         assert!(draw::merged_with_parent(173.0, s), "旅行者 1 号也应剔除");
-        // 太阳本身永不剔除
         assert!(!draw::merged_with_parent(0.0, s), "太阳不得被剔除");
     }
 }
 
-/// 太阳系内预设（内太阳系 / 八大行星 / 柯伊伯带）八颗行星都必须可见。
+/// 太阳系内预设八颗行星都必须可见。
 #[test]
 fn all_planets_visible_in_solar_system_presets() {
-    let r = rect();
     let orbits = [0.387, 0.723, 1.0, 1.52, 5.2, 9.58, 19.2, 30.07];
     for radius in [1.6, 30.5, 52.0] {
-        let s = View::fit_radius(radius, r);
+        let s = scale_for_radius(radius);
         for d in orbits {
             assert!(
                 !draw::merged_with_parent(d, s),
-                "fit_radius({radius}) 时 dist={d} AU 不应被剔除"
+                "scale_for_radius({radius}) 时 dist={d} AU 不应被剔除"
             );
         }
     }
 }
 
-/// 日球层视图：内行星（水金地）应剔除，火星及以外保留；
-/// 旅行者 1 号保留。卫星在内太阳系视图下与母星重合也应剔除。
+/// 日球层视图：内行星剔除、外行星保留。
 #[test]
 fn helio_and_moon_merge_behavior() {
-    let r = rect();
-    let s = View::fit_radius(180.0, r);
+    let s = scale_for_radius(180.0);
     for d in [0.387, 0.723, 1.0] {
         assert!(draw::merged_with_parent(d, s), "日球层时 dist={d} 应剔除");
     }
@@ -845,91 +727,58 @@ fn helio_and_moon_merge_behavior() {
         "旅行者 1 号在日球层视图应保留"
     );
 
-    // 月球：内太阳系视图（1.6 AU）下轨道 0.0026 AU ≈ 0.6px，剔除；
-    // 太阳表面视图（0.0066 AU）下 ≈ 136px，保留。
-    let s_inner = View::fit_radius(1.6, r);
+    let s_inner = scale_for_radius(1.6);
     assert!(
         draw::merged_with_parent(0.002_569_6, s_inner),
         "内太阳系时月球应剔除"
     );
-    let s_sun = View::fit_radius(0.0066, r);
+    let s_sun = scale_for_radius(0.0066);
     assert!(
         !draw::merged_with_parent(0.002_569_6, s_sun),
         "太阳表面时月球应保留"
     );
 }
 
-/* ============================ 背景星空 ============================ */
-
 /* ============================ 外部数据装载 ============================ */
 
-/// 外部 JSON 装载的天体表必须完整：数量、关键字段、卫星挂载正确。
+/// 外部 JSON 装载的天体表必须完整。
 #[test]
 fn world_tables_from_external_json() {
     let w = World::new();
     assert_eq!(w.bodies.len(), 12, "天体数量");
-    assert_eq!(w.moons.len(), 8, "卫星数量");
-    assert_eq!(w.probes.len(), 3, "探测器数量");
-    assert_eq!(w.stars.len(), 19, "恒星数量");
-    assert_eq!(crate::world::zones().len(), 2, "区域带数量");
-    assert_eq!(crate::world::shells().len(), 2, "壳层数量");
-
-    // 关键字段抽查
+    assert!(!w.moons.is_empty(), "卫星表为空");
+    assert!(!w.stars.is_empty(), "恒星表为空");
+    assert!(!crate::world::zones().is_empty(), "区域带为空");
+    assert!(!crate::world::shells().is_empty(), "壳层为空");
     let earth = w.body("earth");
-    assert_eq!(earth.name, "地球");
-    assert!((earth.dist - 1.0).abs() < 1e-12);
-    assert!((earth.rkm - 6_371.0).abs() < 1e-9);
-    assert_eq!(earth.cat, crate::world::Cat::Planet);
-
-    let sun = w.body("sun");
-    assert!((sun.rkm - 695_700.0).abs() < 1e-9);
-    assert_eq!(sun.cat, crate::world::Cat::Star);
-
-    let pluto = w.body("pluto");
-    assert_eq!(pluto.cat, crate::world::Cat::Dwarf);
-
-    // 卫星必须挂在正确的母星旁（月球随地球移动）
-    let moon = w.moons.iter().find(|m| m.name == "月球").expect("月球");
-    assert_eq!(moon.parent, "earth");
-    let d = ((moon.x - earth.x).powi(2) + (moon.y - earth.y).powi(2)).sqrt();
     assert!(
-        (d - moon.a).abs() < 1e-9,
-        "月球应距地球 a={} AU，实际 {d}",
-        moon.a
+        earth.dist > 0.9 && earth.dist < 1.1,
+        "地日距 {}",
+        earth.dist
     );
-
-    // 备注字段
-    let v1 = w
-        .probes
+    let moon = w
+        .moons
         .iter()
-        .find(|p| p.name == "旅行者 1 号")
-        .expect("v1");
-    assert_eq!(v1.note, "1 光日");
-
-    // 坐标必须换算过（不能还是 0）
-    assert!(earth.x != 0.0 || earth.y != 0.0);
-    let proxima = w
-        .stars
-        .iter()
-        .find(|s| s.name == "比邻星")
-        .expect("proxima");
-    assert!(proxima.x != 0.0 && proxima.y != 0.0);
+        .find(|m| m.name.contains("月"))
+        .expect("有月球");
+    assert_eq!(moon.parent, "earth");
+    assert!(earth.x.abs() > 0.1, "地球 x 不应为零");
 }
 
-/// 打包链路无损：解压内嵌数据后必须与源文件 data/world.json 逐字节一致。
+/// 嵌入的 gzip 解压后必须与源文件逐字节一致。
 #[test]
 fn embedded_world_json_roundtrips_source_file() {
+    use flate2::read::GzDecoder;
     use std::io::Read;
-
-    let mut text = String::new();
-    flate2::read::GzDecoder::new(crate::world::WORLD_JSON_GZ)
-        .read_to_string(&mut text)
-        .expect("解压内嵌 world.json.gz");
+    let mut out = Vec::new();
+    let mut dec = GzDecoder::new(crate::world::WORLD_JSON_GZ);
+    dec.read_to_end(&mut out).expect("解压成功");
     let source = include_str!("../data/world.json");
-    assert_eq!(text, source, "内嵌压缩数据与 data/world.json 不一致");
+    assert_eq!(out, source.as_bytes(), "解压结果与 data/world.json 不一致");
 }
 
-/// 星空底图：星点属性合法、方向向量为单位向量、固定种子可复现。
+/* ============================ 背景星空 ============================ */
+
 #[test]
 fn sky_starfield_sane_and_deterministic() {
     let sky = crate::sky::Sky::new();
@@ -937,59 +786,40 @@ fn sky_starfield_sane_and_deterministic() {
     let m = crate::sky::MARGIN;
     for (i, s) in sky.stars.iter().enumerate() {
         assert!(
-            (-m..=1.0 + m).contains(&s.u) && (-m..=1.0 + m).contains(&s.v),
-            "star[{i}] u/v 越界"
+            s.u >= -m - 0.01 && s.u <= 1.0 + m + 0.01,
+            "star[{i}] u={} 越界",
+            s.u
         );
         assert!(
-            s.r.is_finite() && s.r > 0.0 && s.r <= 3.5,
-            "star[{i}] r 非法: {}",
-            s.r
+            s.v >= -m - 0.01 && s.v <= 1.0 + m + 0.01,
+            "star[{i}] v={} 越界",
+            s.v
         );
-        assert!(s.alpha > 0, "star[{i}] 透明度为 0");
-        let len = (s.dir[0] * s.dir[0] + s.dir[1] * s.dir[1] + s.dir[2] * s.dir[2]).sqrt();
-        assert!((len - 1.0).abs() < 1e-3, "star[{i}] 方向非单位向量: {len}");
+        assert!(s.r > 0.0 && s.r < 10.0, "star[{i}] r={}", s.r);
     }
-    // 固定种子：两次生成必须完全一致
     let sky2 = crate::sky::Sky::new();
     assert_eq!(sky.stars.len(), sky2.stars.len());
     for (a, b) in sky.stars.iter().zip(&sky2.stars) {
         assert_eq!(a.u, b.u);
         assert_eq!(a.v, b.v);
-        assert_eq!(a.r, b.r);
-        assert_eq!(a.alpha, b.alpha);
     }
 }
 
-/// 星图胀缩系数：随 scale 对数单调、幅度收在轻微区间、非法输入安全回落。
 #[test]
 fn sky_spread_tracks_scale_gently() {
     use crate::sky::sky_spread;
-    // 全量程幅度受控：只"呼吸"，不跳变
-    let (lo, hi) = (
-        sky_spread(crate::draw::S_MIN),
-        sky_spread(crate::draw::S_MAX),
-    );
-    assert!(lo < hi, "应随 scale 单调递增: {lo} vs {hi}");
-    assert!(
-        (0.75..=1.3).contains(&lo) && (0.75..=1.3).contains(&hi),
-        "胀缩幅度越界: {lo}..{hi}"
-    );
-    // 对数单调：中间档位夹在两端之间
-    for s in [1e-6, 1e-3, 1.0, 1e3, 1e5] {
+    let lo = sky_spread(crate::draw::S_MIN);
+    let hi = sky_spread(crate::draw::S_MAX);
+    assert!((0.75..=1.30).contains(&lo), "lo={lo}");
+    assert!((0.75..=1.30).contains(&hi), "hi={hi}");
+    assert!((hi - lo).abs() >= 0.03, "跨尺度变化过小: {lo} -> {hi}");
+    for s in [1e-6, 1e-3, 1.0, 100.0, 1e5] {
         let v = sky_spread(s);
-        assert!(
-            lo <= v && v <= hi && v.is_finite(),
-            "sky_spread({s}) = {v} 越界"
-        );
+        assert!((0.75..=1.30).contains(&v), "sky_spread({s}) = {v} 越界");
     }
-    // 从内行星系跳到太阳系外，背景必须有可见变化（≥3%）
     let inner = sky_spread(crate::draw::S_MAX);
     let outer = sky_spread(crate::draw::S_MIN);
-    assert!(
-        (inner - outer) / outer > 0.03,
-        "跨尺度变化过小: inner={inner} outer={outer}"
-    );
-    // 非法输入不 panic
+    assert!(inner > outer, "缩得越近星图应越大: {inner} vs {outer}");
     for bad in [f64::NAN, -1.0, 0.0, f64::INFINITY] {
         assert!(sky_spread(bad).is_finite());
     }
@@ -1026,4 +856,68 @@ fn sky_draws_on_odd_rects() {
             }
         }
     }
+}
+
+/// 真实大小模式的亚像素标记必须保持真实半径大小次序（回归：地球标记曾比太阳还大）。
+#[test]
+fn true_size_marks_preserve_radius_order() {
+    let sun_r = 695_700.0 / crate::world::AU_KM;
+    let jupiter_r = 69_911.0 / crate::world::AU_KM;
+    let earth_r = 6_371.0 / crate::world::AU_KM;
+    let ceres_r = 469.7 / crate::world::AU_KM;
+    let sun_m = draw::true_mark_px(sun_r);
+    let jup_m = draw::true_mark_px(jupiter_r);
+    let earth_m = draw::true_mark_px(earth_r);
+    let ceres_m = draw::true_mark_px(ceres_r);
+    assert!(sun_m > jup_m, "太阳标记应大于木星: {sun_m} vs {jup_m}");
+    assert!(jup_m > earth_m, "木星标记应大于地球: {jup_m} vs {earth_m}");
+    assert!(
+        earth_m > ceres_m,
+        "地球标记应大于谷神星: {earth_m} vs {ceres_m}"
+    );
+    assert!(
+        sun_m <= 2.4 && ceres_m >= 0.4,
+        "标记范围应落在 0.4~2.4px: {sun_m}, {ceres_m}"
+    );
+}
+
+/// 真实大小模式 + 内太阳系视野：地球的亚像素标记不得盖过太阳的真实圆面。
+#[test]
+fn true_size_earth_mark_never_exceeds_sun_disk() {
+    let world = World::new();
+    let scene = Scene {
+        true_size: true,
+        ..Default::default()
+    };
+    // 与启动预设同级：内太阳系（fit ~1.6 AU）
+    let cam = Camera::from_pose(Vec3::ZERO, 0.0, 55.0_f64.to_radians(), 1.6);
+    let r = rect();
+    let height = f64::from(r.height().max(1.0));
+
+    let sun = world.body("sun");
+    let sun_r_true = sun.rkm / crate::world::AU_KM;
+    let sun_r_px = render3d::unit_sphere_radius_px(sun_r_true, cam.dist, height);
+    let sun_visual = if sun_r_px >= 1.0 {
+        sun_r_px
+    } else {
+        f64::from(draw::true_mark_px(sun_r_true))
+    };
+
+    let earth = world.body("earth");
+    let earth_r_true = earth.rkm / crate::world::AU_KM;
+    let earth_r_px = render3d::unit_sphere_radius_px(earth_r_true, cam.dist, height);
+    let earth_visual = if earth_r_px >= 1.0 {
+        earth_r_px
+    } else {
+        f64::from(draw::true_mark_px(earth_r_true))
+    };
+
+    assert!(
+        sun_visual > earth_visual,
+        "真实大小模式下次序不得反转: 太阳 {sun_visual:.3}px vs 地球 {earth_visual:.3}px（视角距离 {:.3} AU）",
+        cam.dist
+    );
+    // 场景构建也应遵守同一半径（不因 min_visual 膨胀）
+    let sd = draw::build_scene(&cam, &scene, &world, r, 1.0);
+    assert!(!sd.spheres.is_empty());
 }

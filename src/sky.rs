@@ -17,6 +17,7 @@ use eframe::egui::{Color32, Painter, Pos2, Rect};
 pub static SKY: LazyLock<Sky> = LazyLock::new(Sky::new);
 
 /// 一颗装饰星。`u/v` 为画布归一化位置（-0.35~1.35，含胀缩余量），与视图无关。
+#[allow(dead_code)]
 pub struct SkyStar {
     /// 单位球方向向量（为将来 3D 旋转预留）
     #[allow(dead_code)]
@@ -30,6 +31,7 @@ pub struct SkyStar {
 }
 
 /// 银河带的柔光斑（半径按画布短边归一化）
+#[allow(dead_code)]
 struct Blob {
     u: f32,
     v: f32,
@@ -42,6 +44,7 @@ struct Blob {
 /// 保证星图胀缩（见 [`sky_spread`]）时屏幕内不露空边。
 pub const MARGIN: f32 = 0.35;
 
+#[allow(dead_code)]
 pub struct Sky {
     pub stars: Vec<SkyStar>,
     blobs: Vec<Blob>,
@@ -119,6 +122,7 @@ impl Sky {
     /// 画到画布上。`spread` 为星图胀缩系数（见 [`sky_spread`]），
     /// 星点与辉光绕画布中心同步缩放；生成域余量保证任何合法 spread 下
     /// 屏幕内不露空边。
+    #[allow(dead_code)]
     pub fn draw(&self, painter: &Painter, rect: Rect, spread: f32) {
         let (w, h) = (rect.width(), rect.height());
         if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
@@ -175,6 +179,7 @@ impl Default for Sky {
 }
 
 /// 星点屏幕位置：绕画布中心按 `spread` 胀缩。
+#[allow(dead_code)]
 fn scaled_pos(center: Pos2, w: f32, h: f32, u: f32, v: f32, spread: f32) -> Pos2 {
     Pos2::new(
         center.x + (u - 0.5) * w * spread,

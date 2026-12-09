@@ -7,19 +7,21 @@
 
 ## 运行
 
-**双击 `run.bat`**（项目根目录）即可：自动编译 release 并全屏启动，控制台随即关闭。
-已在运行时再次双击不会重复启动。
+**双击 `run.bat`**（项目根目录）即可：自动编译 **debug** 并全屏启动，控制台随即关闭。
+已在运行时再次双击不会重复启动。日常开发用 debug（编译快、stderr 日志可见）；
+需要性能更好的二进制时用 `cargo build --release` 自行编译。
 
 命令行方式：
 
 ```bash
-cargo run --release
+cargo run
 ```
 
 启动后为全屏无标题栏窗口，按 `Esc` 或点左上角「关闭 (Esc)」退出。
 
 release 版是 GUI 子系统（`windows_subsystem = "windows"`），启动不会拖一个黑色控制台窗口；
-代价是 release 下从双击/`run.bat` 启动时没有 stderr，`FAKE_SELFTEST` 的 `[selftest]` 运行日志会直接丢掉（它走 stderr，**不进** crash.log）；要看实时日志请用 debug 版。crash.log 里只有 panic 现场。
+代价是 release 下启动时没有 stderr，`FAKE_SELFTEST` 的 `[selftest]` 运行日志会直接丢掉（它走 stderr，**不进** crash.log）；
+debug 版（即 `run.bat` 默认）带控制台，实时日志可见。crash.log 里只有 panic 现场。
 
 崩溃日志位置（按优先级，取第一个能写的）：
 
@@ -46,7 +48,8 @@ release 版是 GUI 子系统（`windows_subsystem = "windows"`），启动不会
 
 ## 显示开关
 
-- **轨道**：行星与大卫星的轨道圆
+- **黄道膜**（默认开）：几乎透明的黄道平面，掠射/穿越黄道面时轻微起雾发亮
+- **轨道**（默认关）：行星与大卫星的轨道椭圆线
 - **标签**：天体名称 + 距离/直径（带矩形避让）
 - **卫星**：月球、木卫一~四、土卫六、海卫一、卡戎
 - **星空背景**：球壳星点 + 银河带辉光，随缩放轻微胀缩（大跨度换挡时背景跟着"呼吸"）
@@ -73,7 +76,7 @@ release 版是 GUI 子系统（`windows_subsystem = "windows"`），启动不会
 | `data/world.json` | **天体数据唯一来源**（天体/卫星/探测器/恒星/区域带/壳层），改数据只改这里 |
 | `build.rs` | 打包时把 `data/world.json` gzip 压缩嵌入二进制（构建期校验 JSON 语法） |
 | `src/world.rs` | 外部数据装载（运行时解压解析）、RA/Dec→黄道坐标换算、距离/光行时格式化 |
-| `src/draw.rs` | 视图变换（锚点平滑缩放）、网格/环带/轨道/天体/标签避让/比例尺 |
+| `src/draw.rs` | 3D 场景构建（黄道膜/天体/轨道线/标签避让/比例尺） |
 | `src/sky.rs` | 背景星空（球壳星点 + 银河带辉光，随缩放轻微胀缩） |
 | `src/app.rs` | 输入处理、浮动面板（读数/控制/列表）、预设、光速演示 |
 | `src/main.rs` | eframe 入口 |
@@ -82,7 +85,8 @@ release 版是 GUI 子系统（`windows_subsystem = "windows"`），启动不会
 
 - 天体数据的唯一来源是 `data/world.json`（人可编辑），打包时 gzip 压缩嵌入 exe
   （6 KB → 1.8 KB），运行时解压解析——改数据后重新 `cargo build --release` 即可生效
-- 行星方位取 **J2000 历元平均黄经**，轨道按**正圆**绘制（冥王星实际偏心率 0.25）
+- 行星/卫星位置由**轨道六根数经开普勒方程**计算（含真实偏心率与轨道倾角，如冥王星偏心 0.25、倾角 17°）；
+  轨道线默认关闭，位置本身即真实轨道上的点
 - 恒星按赤经/赤纬换算到黄道坐标，**沿黄经方向放到真实距离处**，标签标注偏离黄道面的黄纬
 - 探测器距离为 2026 年前后估算值；旅行者 1 号 173.1 AU 对应 2026-11-18 抵达 1 光日
 - 半径取平均半径，单位 km
@@ -106,3 +110,17 @@ cargo test
 ```
 
 当前状态：三项全部通过。
+
+## CI / 发布
+
+GitHub Actions（`.github/workflows/ci.yml`）在 push / PR / 打 tag 时自动跑：
+
+1. **质量门槛**：`fmt --check` + `clippy -D warnings` + `test`
+2. **三平台 release 构建**：Windows x64 / Linux x64 / macOS ARM64，构建产物以 artifact 上传
+3. **推送 `v*` 签时**：自动创建 GitHub Release 并挂上三平台二进制
+
+```bash
+git tag v0.3.0 && git push origin v0.3.0   # 触发自动发布
+```
+
+CI 用各平台官方稳定工具链编译（不受本机 `rust-toolchain.toml` 的 windows-gnu 限制）。

@@ -1,7 +1,7 @@
 //! 天体数据、坐标换算与格式化。
 //!
-//! 行星方位取 J2000 历元平均黄经（示意），轨道按正圆处理；
-//! 恒星按赤经/赤纬换算到黄道坐标，再沿投影方向放到真实距离处。
+//! 轨道按**开普勒近似**（J2000 平均要素 + 二体外推）计算三维位置；
+//! 恒星/探测器按赤经/赤纬换算到黄道三维直角坐标。
 //!
 //! 天体数据的唯一来源是外部文件 `data/world.json`（人可编辑），
 //! 打包时由 `build.rs` gzip 压缩嵌入二进制，运行时解压解析
@@ -12,10 +12,14 @@ use std::sync::LazyLock;
 
 use serde::Deserialize;
 
+use crate::linalg::Vec3;
+
 pub const AU_KM: f64 = 149_597_870.7;
 pub const LY_AU: f64 = 63_241.077_084;
 /// 光速，AU/秒
 pub const C_AU_PER_S: f64 = 1.0 / 499.004_784;
+/// J2000 历元（儒略日 2451545.0）对应的 Unix 日（2000-01-01 12:00 TT ≈ 946728000 s）
+pub const J2000_UNIX_S: f64 = 946_728_000.0;
 
 const OBLIQ: f64 = 23.439_291 * PI / 180.0;
 
@@ -30,7 +34,96 @@ pub enum Cat {
     Dwarf,
 }
 
+/// 轨道六根数（J2000 平均要素，度）。缺省整组时退回正圆。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Elements {
+    /// 半长轴（AU）
+    pub a: f64,
+    pub ecc: f64,
+    pub incl_deg: f64,
+    pub node_deg: f64,
+    pub argp_deg: f64,
+    /// J2000 历元平近点角（deg）
+    pub m0_deg: f64,
+}
+
+impl Elements {
+    /// 公转周期（天），开普勒第三定律：P = a^1.5 年
+    pub fn period_days(&self) -> f64 {
+        if self.a <= 0.0 {
+            return 0.0;
+        }
+        self.a.powf(1.5) * 365.256_363
+    }
+
+    /// 给定时刻（J2000 起算的天数）的日心/母心位置（AU）。
+    pub fn position_at(&self, days_since_j2000: f64) -> Vec3 {
+        if self.a <= 0.0 {
+            return Vec3::ZERO;
+        }
+        let period = self.period_days().max(1e-9);
+        let m = (self.m0_deg + 360.0 * days_since_j2000 / period).to_radians();
+        let e = self.ecc.clamp(0.0, 0.999_99);
+        // 开普勒方程 M = E - e sin E，牛顿迭代
+        let mut big_e = m;
+        for _ in 0..12 {
+            let f = big_e - e * big_e.sin() - m;
+            let fp = 1.0 - e * big_e.cos();
+            let d = f / fp;
+            big_e -= d;
+            if d.abs() < 1e-12 {
+                break;
+            }
+        }
+        let cos_e = big_e.cos();
+        let sin_e = big_e.sin();
+        let r = self.a * (1.0 - e * cos_e);
+        // 轨道平面内
+        let xp = self.a * (cos_e - e);
+        let yp = self.a * (1.0 - e * e).max(0.0).sqrt() * sin_e;
+        let _ = r;
+
+        let w = self.argp_deg.to_radians();
+        let om = self.node_deg.to_radians();
+        let i = self.incl_deg.to_radians();
+        // 近日点幅角 → 升交点 → 倾角
+        let x1 = xp * w.cos() - yp * w.sin();
+        let y1 = xp * w.sin() + yp * w.cos();
+        let x2 = x1;
+        let y2 = y1 * i.cos();
+        let z2 = y1 * i.sin();
+        Vec3::new(
+            x2 * om.cos() - y2 * om.sin(),
+            x2 * om.sin() + y2 * om.cos(),
+            z2,
+        )
+    }
+
+    /// 采样整条椭圆（3D，相对母心/日心），供轨道线绘制。
+    pub fn sample_orbit(&self, segments: usize, days_since_j2000: f64) -> Vec<Vec3> {
+        if self.a <= 0.0 {
+            return Vec::new();
+        }
+        let period = self.period_days().max(1e-9);
+        let t0 = days_since_j2000 - (days_since_j2000.rem_euclid(period));
+        // 从当前平均近点角前后各采样半圈，覆盖整圈
+        let m_now = self.m0_deg + 360.0 * days_since_j2000 / period;
+        let mut out = Vec::with_capacity(segments + 1);
+        for k in 0..=segments {
+            let m = m_now + 360.0 * (k as f64) / (segments as f64);
+            let days = t0 + (m - self.m0_deg) * period / 360.0;
+            out.push(self.position_at(days));
+        }
+        out
+    }
+}
+
+fn opt_f64(v: Option<f64>, d: f64) -> f64 {
+    v.unwrap_or(d)
+}
+
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 pub struct Body {
     pub id: &'static str,
     pub name: &'static str,
@@ -42,20 +135,49 @@ pub struct Body {
     pub lon_deg: f64,
     pub rgb: [u8; 3],
     pub pri: i32,
+    /// 黄道坐标（AU）。`dist` 仍保留供 2D 语义/读数使用
     pub x: f64,
     pub y: f64,
+    pub z: f64,
+    /// 轨道要素；太阳为 None
+    pub elem: Option<Elements>,
+    /// 自转周期（小时，负 = 逆转）
+    pub rot_h: f64,
+    /// 轴倾角（deg）
+    pub tilt_deg: f64,
+    /// 是否有环
+    pub rings: bool,
+}
+
+impl Body {
+    pub fn pos(&self) -> Vec3 {
+        Vec3::new(self.x, self.y, self.z)
+    }
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 pub struct Moon {
     pub name: &'static str,
     pub parent: &'static str,
-    /// 到母星的距离（AU）
+    /// 半长轴（AU，到母星）
     pub a: f64,
     pub rkm: f64,
     pub rgb: [u8; 3],
     pub x: f64,
     pub y: f64,
+    pub z: f64,
+    pub elem: Option<Elements>,
+    /// 公转周期（天）
+    pub period_d: f64,
+    /// 潮汐锁定
+    pub tidal_lock: bool,
+}
+
+impl Moon {
+    pub fn pos(&self) -> Vec3 {
+        Vec3::new(self.x, self.y, self.z)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +189,13 @@ pub struct Probe {
     pub note: &'static str,
     pub x: f64,
     pub y: f64,
+    pub z: f64,
+}
+
+impl Probe {
+    pub fn pos(&self) -> Vec3 {
+        Vec3::new(self.x, self.y, self.z)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -79,7 +208,18 @@ pub struct Star {
     pub far: bool,
     pub x: f64,
     pub y: f64,
+    pub z: f64,
     pub lat_deg: f64,
+}
+
+impl Star {
+    pub fn pos(&self) -> Vec3 {
+        Vec3::new(self.x, self.y, self.z)
+    }
+    /// 距太阳距离（AU）
+    pub fn dist_au(&self) -> f64 {
+        self.d_ly * LY_AU
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -87,7 +227,9 @@ pub struct Zone {
     pub name: &'static str,
     pub r0: f64,
     pub r1: f64,
+    #[allow(dead_code)] // 圈线移除后保留数据（后续膜着色/标签配色用）
     pub rgb: [u8; 3],
+    #[allow(dead_code)]
     pub alpha: u8,
 }
 
@@ -95,6 +237,7 @@ pub struct Zone {
 pub struct Shell {
     pub name: &'static str,
     pub r: f64,
+    #[allow(dead_code)] // 圈线移除后保留数据
     pub rgb: [u8; 3],
 }
 
@@ -106,6 +249,30 @@ fn ra_dec_to_ecl(ra_h: f64, dec_deg: f64) -> (f64, f64) {
     let y = ra.sin() * OBLIQ.cos() + dec.tan() * OBLIQ.sin();
     let x = ra.cos();
     (y.atan2(x), beta)
+}
+
+/// 三维方向：赤经赤纬 + 距离 → 黄道直角坐标（AU）。
+fn dir_to_ecl_pos(ra_h: f64, dec_deg: f64, dist_au: f64) -> (f64, f64, f64) {
+    let (lon, lat) = ra_dec_to_ecl(ra_h, dec_deg);
+    (
+        dist_au * lon.cos() * lat.cos(),
+        dist_au * lon.sin() * lat.cos(),
+        dist_au * lat.sin(),
+    )
+}
+
+/// 距 J2000 的天数（可给定 unix 秒）。
+pub fn days_since_j2000(unix_s: f64) -> f64 {
+    (unix_s - J2000_UNIX_S) / 86_400.0
+}
+
+/// 当前时刻距 J2000 的天数。
+pub fn now_days() -> f64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(J2000_UNIX_S);
+    days_since_j2000(now)
 }
 
 /* ============================ 外部数据装载 ============================ */
@@ -135,6 +302,15 @@ struct BodyJson {
     lon_deg: f64,
     rgb: Rgb,
     pri: i32,
+    a_au: Option<f64>,
+    ecc: Option<f64>,
+    incl_deg: Option<f64>,
+    node_deg: Option<f64>,
+    argp_deg: Option<f64>,
+    m0_deg: Option<f64>,
+    rot_h: Option<f64>,
+    tilt_deg: Option<f64>,
+    rings: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -145,6 +321,13 @@ struct MoonJson {
     rkm: f64,
     ang_deg: f64,
     rgb: Rgb,
+    ecc: Option<f64>,
+    incl_deg: Option<f64>,
+    node_deg: Option<f64>,
+    argp_deg: Option<f64>,
+    m0_deg: Option<f64>,
+    period_d: Option<f64>,
+    tidal_lock: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -213,6 +396,22 @@ fn leak(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
 
+fn body_elements(b: &BodyJson) -> Option<Elements> {
+    // 太阳无轨道；a_au 缺省或为 0 时视为无要素（退回正圆摆放）
+    let a = b.a_au.unwrap_or(b.dist_au);
+    if a <= 0.0 {
+        return None;
+    }
+    Some(Elements {
+        a,
+        ecc: opt_f64(b.ecc, 0.0).clamp(0.0, 0.999),
+        incl_deg: opt_f64(b.incl_deg, 0.0),
+        node_deg: opt_f64(b.node_deg, 0.0),
+        argp_deg: opt_f64(b.argp_deg, 0.0),
+        m0_deg: opt_f64(b.m0_deg, b.lon_deg),
+    })
+}
+
 /// 解压内嵌数据并构建天体表。打包期已校验 JSON 语法，
 /// 这里解析失败属程序/数据缺陷，直接 panic（进 crash.log）。
 fn load_tables() -> Tables {
@@ -224,49 +423,80 @@ fn load_tables() -> Tables {
         .expect("解压内嵌 world.json.gz 失败");
     let raw: WorldJson = serde_json::from_str(&json).expect("解析内嵌 world.json 失败");
 
+    let days = now_days();
+
     let mut bodies: Vec<Body> = raw
         .bodies
         .into_iter()
-        .map(|b| Body {
-            id: leak(b.id),
-            name: leak(b.name),
-            cat: b.cat,
-            dist: b.dist_au,
-            rkm: b.rkm,
-            lon_deg: b.lon_deg,
-            rgb: b.rgb,
-            pri: b.pri,
-            x: 0.0,
-            y: 0.0,
+        .map(|b| {
+            let elem = body_elements(&b);
+            let pos = elem.map(|e| e.position_at(days)).unwrap_or_else(|| {
+                let l = b.lon_deg.to_radians();
+                Vec3::new(b.dist_au * l.cos(), -b.dist_au * l.sin(), 0.0)
+            });
+            Body {
+                id: leak(b.id),
+                name: leak(b.name),
+                cat: b.cat,
+                dist: b.dist_au,
+                rkm: b.rkm,
+                lon_deg: b.lon_deg,
+                rgb: b.rgb,
+                pri: b.pri,
+                x: pos.x,
+                y: pos.y,
+                z: pos.z,
+                elem,
+                rot_h: opt_f64(b.rot_h, 0.0),
+                tilt_deg: opt_f64(b.tilt_deg, 0.0),
+                rings: b.rings.unwrap_or(false),
+            }
         })
         .collect();
-    for b in &mut bodies {
-        let l = b.lon_deg.to_radians();
-        b.x = b.dist * l.cos();
-        b.y = -b.dist * l.sin();
+    // 保持太阳在原点（开普勒无意义）
+    if let Some(sun) = bodies.iter_mut().find(|b| b.id == "sun") {
+        sun.x = 0.0;
+        sun.y = 0.0;
+        sun.z = 0.0;
+        sun.elem = None;
     }
-    let by_id = |id: &str| -> (f64, f64) {
+
+    let by_id = |id: &str| -> Vec3 {
         bodies
             .iter()
             .find(|b| b.id == id)
-            .map(|b| (b.x, b.y))
-            .unwrap_or((0.0, 0.0))
+            .map(|b| b.pos())
+            .unwrap_or(Vec3::ZERO)
     };
 
     let moons = raw
         .moons
         .into_iter()
         .map(|m| {
-            let (px, py) = by_id(&m.parent);
-            let t = m.ang_deg.to_radians();
+            let parent = by_id(&m.parent);
+            let a = m.a_au;
+            let el = Elements {
+                a,
+                ecc: opt_f64(m.ecc, 0.0).clamp(0.0, 0.9),
+                incl_deg: opt_f64(m.incl_deg, 0.0),
+                node_deg: opt_f64(m.node_deg, 0.0),
+                argp_deg: opt_f64(m.argp_deg, 0.0),
+                m0_deg: opt_f64(m.m0_deg, m.ang_deg),
+            };
+            let rel = el.position_at(days);
+            let period_d = opt_f64(m.period_d, 0.0);
             Moon {
                 name: leak(m.name),
                 parent: leak(m.parent),
-                a: m.a_au,
+                a,
                 rkm: m.rkm,
                 rgb: m.rgb,
-                x: px + m.a_au * t.cos(),
-                y: py - m.a_au * t.sin(),
+                x: parent.x + rel.x,
+                y: parent.y + rel.y,
+                z: parent.z + rel.z,
+                elem: Some(el),
+                period_d,
+                tidal_lock: m.tidal_lock.unwrap_or(false),
             }
         })
         .collect();
@@ -275,15 +505,16 @@ fn load_tables() -> Tables {
         .probes
         .into_iter()
         .map(|p| {
-            let (lon, _) = ra_dec_to_ecl(p.ra_h, p.dec_deg);
+            let (x, y, z) = dir_to_ecl_pos(p.ra_h, p.dec_deg, p.dist_au);
             Probe {
                 name: leak(p.name),
                 dist: p.dist_au,
                 rgb: p.rgb,
                 pri: p.pri,
                 note: leak(p.note),
-                x: p.dist_au * lon.cos(),
-                y: -p.dist_au * lon.sin(),
+                x,
+                y,
+                z,
             }
         })
         .collect();
@@ -292,16 +523,18 @@ fn load_tables() -> Tables {
         .stars
         .into_iter()
         .map(|s| {
-            let (lon, lat) = ra_dec_to_ecl(s.ra_h, s.dec_deg);
             let dist_au = s.d_ly * LY_AU;
+            let (x, y, z) = dir_to_ecl_pos(s.ra_h, s.dec_deg, dist_au);
+            let (_, lat) = ra_dec_to_ecl(s.ra_h, s.dec_deg);
             Star {
                 name: leak(s.name),
                 d_ly: s.d_ly,
                 rgb: s.rgb,
                 pri: s.pri,
                 far: s.far,
-                x: dist_au * lon.cos(),
-                y: -dist_au * lon.sin(),
+                x,
+                y,
+                z,
                 lat_deg: lat.to_degrees(),
             }
         })
@@ -365,13 +598,6 @@ impl World {
     }
 }
 
-impl Star {
-    /// 距太阳距离（AU）
-    pub fn dist_au(&self) -> f64 {
-        self.d_ly * LY_AU
-    }
-}
-
 /* ---------- 格式化 ---------- */
 
 pub fn group_thousands(n: u64) -> String {
@@ -427,7 +653,6 @@ fn round_to(v: f64, decimals: i32) -> f64 {
 /// `1e4 AU – 1 光年` 用万 AU；`≥1 光年` 用光年。
 pub fn dist(au: f64) -> Dist {
     if !au.is_finite() || au < 0.0 {
-        // NaN / 负数没有物理意义：显示占位符，而不是 "inf 光年" / "-1.49 亿 km"
         return Dist {
             text: "—".to_string(),
             unit: DistUnit::Au,
@@ -552,31 +777,23 @@ mod tests {
         assert_eq!(fmt_dist(1.0), "1 AU");
         assert_eq!(fmt_dist(0.0), "0");
         assert!(fmt_dist(LY_AU).contains("光年"));
-        assert!(fmt_dist(0.001 * AU_KM / AU_KM).contains("AU") || fmt_dist(0.001).contains("km"));
     }
 
     /// 每一级单位都必须真的可达，且切换点连续
     #[test]
     fn dist_unit_ladder_reachable() {
-        // km：太阳直径这种量级
         assert_eq!(fmt_dist(0.001), "149,598 km");
-        // 地月距离落在 km 档
         assert_eq!(dist(0.002_569_6).unit, DistUnit::Km);
         assert!(fmt_dist(0.002_569_6).starts_with("384,4"));
-        // AU 小数
         assert_eq!(fmt_dist(0.5), "0.5 AU");
-        // AU 整数 + 千分位
         assert_eq!(fmt_dist(30.07), "30.1 AU");
         assert_eq!(fmt_dist(2000.0), "2,000 AU");
-        // 万 AU：1e4 ~ 1 光年
         assert_eq!(fmt_dist(1e4), "1 万 AU");
         assert_eq!(dist(1e4).unit, DistUnit::WanAu);
         assert_eq!(fmt_dist(30_000.0), "3 万 AU");
-        // 光年：≥1 光年
         assert_eq!(fmt_dist(LY_AU), "1 光年");
         assert_eq!(fmt_dist(LY_AU * 4.2465), "4.25 光年");
         assert_eq!(dist(LY_AU).unit, DistUnit::Ly);
-        // 非法输入给占位符，不能漏出 "inf 光年" / "-1.49 亿 km"
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
             assert_eq!(fmt_dist(bad), "—", "fmt_dist({bad})");
         }
@@ -591,7 +808,106 @@ mod tests {
     fn star_distance() {
         let w = World::new();
         let p = w.stars.iter().find(|s| s.name == "比邻星").unwrap();
-        let d = (p.x * p.x + p.y * p.y).sqrt();
+        let d = p.pos().length();
         assert!((d / LY_AU - 4.2465).abs() < 1e-6);
+    }
+
+    #[test]
+    fn kepler_ellipse_geometry() {
+        // e=0.5 的椭圆：r_min = a(1-e)、r_max = a(1+e)
+        let e = Elements {
+            a: 1.0,
+            ecc: 0.5,
+            incl_deg: 0.0,
+            node_deg: 0.0,
+            argp_deg: 0.0,
+            m0_deg: 0.0,
+        };
+        let period = e.period_days();
+        let r_near = e.position_at(0.0).length();
+        let r_far = e.position_at(period / 2.0).length();
+        assert!((r_near - 0.5).abs() < 1e-3, "r_near={r_near}");
+        assert!((r_far - 1.5).abs() < 1e-3, "r_far={r_far}");
+    }
+
+    #[test]
+    fn kepler_inclination_lifts_z() {
+        let e = Elements {
+            a: 1.0,
+            ecc: 0.0,
+            incl_deg: 10.0,
+            node_deg: 0.0,
+            argp_deg: 0.0,
+            m0_deg: 90.0,
+        };
+        let p = e.position_at(0.0);
+        assert!(p.z.abs() > 0.1, "z={}", p.z);
+    }
+
+    #[test]
+    fn orbit_sample_is_closed_ellipse() {
+        let e = Elements {
+            a: 2.0,
+            ecc: 0.3,
+            incl_deg: 5.0,
+            node_deg: 20.0,
+            argp_deg: 40.0,
+            m0_deg: 10.0,
+        };
+        let pts = e.sample_orbit(64, now_days());
+        assert_eq!(pts.len(), 65);
+        // 半径应在 [a(1-e), a(1+e)] 内
+        for p in &pts {
+            let r = p.length();
+            assert!(r > 2.0 * 0.7 - 0.05 && r < 2.0 * 1.3 + 0.05, "r={r}");
+        }
+    }
+
+    #[test]
+    fn world_tables_from_external_json() {
+        let w = World::new();
+        assert_eq!(w.bodies.len(), 12);
+        assert_eq!(w.moons.len(), 8);
+        assert_eq!(w.probes.len(), 3);
+        assert_eq!(w.stars.len(), 19);
+        assert_eq!(zones().len(), 2);
+        assert_eq!(shells().len(), 2);
+
+        let earth = w.body("earth");
+        assert!(earth.elem.is_some());
+        assert!((earth.rot_h - 23.934).abs() < 1e-6);
+        assert!((earth.tilt_deg - 23.44).abs() < 1e-6);
+
+        let saturn = w.body("saturn");
+        assert!(saturn.rings);
+
+        let moon = w.moons.iter().find(|m| m.name == "月球").unwrap();
+        assert_eq!(moon.parent, "earth");
+        assert!(moon.tidal_lock);
+        // 月球应靠近地球
+        let d = (moon.pos() - earth.pos()).length();
+        assert!(d > 0.001 && d < 0.01, "moon-parent dist={d}");
+    }
+
+    #[test]
+    fn probes_keep_full_3d_direction() {
+        let w = World::new();
+        let v1 = w
+            .probes
+            .iter()
+            .find(|p| p.name.contains("旅行者 1"))
+            .unwrap();
+        let r = v1.pos().length();
+        assert!((r - v1.dist).abs() < 1e-6, "r={r} dist={}", v1.dist);
+        // 三维方向不应全在黄道面
+        assert!(v1.z.abs() > 0.1, "z={}", v1.z);
+    }
+
+    #[test]
+    fn star_has_z_out_of_ecliptic() {
+        let w = World::new();
+        let p = w.stars.iter().find(|s| s.name == "比邻星").unwrap();
+        assert!(p.z.abs() > 0.0, "比邻星应在黄道面外");
+        assert!(p.lat_deg.abs() > 10.0);
     }
 }
