@@ -65,7 +65,7 @@ fn draw_only(camera: &Camera, scene: &Scene, world: &World) {
         ..Default::default()
     };
     let mut out = ctx.run_ui(input, |ui| {
-        draw::draw_scene(ui.painter(), camera, scene, world, r);
+        draw::draw_scene(ui.painter(), camera, scene, world, r, None);
         draw::draw_scale_bar(ui.painter(), camera, r, r.max.y - 96.0);
     });
     let shapes = core::mem::take(&mut out.shapes);
@@ -275,6 +275,82 @@ fn membrane_quad_pushed_only_when_enabled() {
     assert!(sd2.membrane_verts.is_empty(), "关闭后不应有膜几何");
 }
 
+/// 近景特写不画黄道膜：相机贴到天体跟前时，那张 ±2400 AU 的巨幅薄纱只会糊屏。
+#[test]
+fn membrane_hidden_at_close_range() {
+    let world = World::new();
+    let scene = Scene {
+        show_membrane: true,
+        ..Default::default()
+    };
+    let far = Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), 52.0);
+    assert_eq!(
+        draw::build_scene(&far, &scene, &world, rect(), 720.0)
+            .membrane_verts
+            .len(),
+        6,
+        "远景应照常画膜"
+    );
+    // 地球特写距离（≈13 个地球半径）
+    let close = Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), 5.7e-4);
+    assert!(
+        draw::build_scene(&close, &scene, &world, rect(), 720.0)
+            .membrane_verts
+            .is_empty(),
+        "近景不该再画膜"
+    );
+}
+
+/// 表面样式：地球独一份，岩石/气态按类别分派，太阳保持纯色。
+#[test]
+fn body_surface_styles_are_mapped() {
+    assert_eq!(draw::body_style("earth"), 1.0, "地球应走地球型表面");
+    for id in ["mercury", "venus", "mars", "pluto", "ceres", "eris"] {
+        assert_eq!(draw::body_style(id), 2.0, "{id} 应走岩石型");
+    }
+    for id in ["jupiter", "saturn", "uranus", "neptune"] {
+        assert_eq!(draw::body_style(id), 3.0, "{id} 应走气态带纹");
+    }
+    assert_eq!(draw::body_style("sun"), 0.0, "太阳保持纯色+自发光");
+    assert_eq!(draw::moon_style("月球"), 2.0, "卫星走岩石型");
+}
+
+/// 球体实例带得动样式：有没有图案只改着色，不改位置/半径。
+#[test]
+fn sphere_instances_carry_style() {
+    let mut sd = render3d::SceneData::new(crate::linalg::Mat4::IDENTITY, Vec3::ZERO, 640, 480);
+    sd.push_sphere(Vec3::new(1.0, 0.0, 0.0), 0.5, [10, 20, 30], 0.0);
+    sd.push_sphere_styled(Vec3::new(2.0, 0.0, 0.0), 0.5, [10, 20, 30], 0.0, 2.0);
+    assert_eq!(sd.spheres.len(), 2);
+    assert_eq!(sd.spheres[0].style_pad[0], 0.0, "普通球体样式应为 0");
+    assert_eq!(sd.spheres[1].style_pad[0], 2.0, "样式应从参数带进去");
+    assert_eq!(
+        sd.spheres[0].pos_radius[3], sd.spheres[1].pos_radius[3],
+        "样式不得影响半径"
+    );
+    assert_eq!(
+        sd.spheres[0].color_emissive, sd.spheres[1].color_emissive,
+        "样式不得影响底色"
+    );
+}
+
+/// 亚像素标记：真实半径越大标记越大（严格单调），且内行星不再是一个像素点。
+#[test]
+fn true_mark_size_is_monotonic_and_visible() {
+    let au_km = crate::world::AU_KM;
+    let sun = draw::true_mark_px(695_700.0 / au_km);
+    let jupiter = draw::true_mark_px(69_911.0 / au_km);
+    let earth = draw::true_mark_px(6_371.0 / au_km);
+    let mercury = draw::true_mark_px(2_440.0 / au_km);
+    let ceres = draw::true_mark_px(470.0 / au_km);
+    assert!(
+        sun > jupiter && jupiter > earth && earth > mercury && mercury > ceres,
+        "标记尺寸次序不得反转: {sun} {jupiter} {earth} {mercury} {ceres}"
+    );
+    assert!(earth >= 2.0, "地球标记至少 2px 半径，实际 {earth}");
+    assert!(sun <= 3.6, "太阳标记别大过头，实际 {sun}");
+}
+
 /// 每颗卫星的母星必须存在。
 #[test]
 fn moon_parents_exist() {
@@ -425,7 +501,7 @@ fn sweep_scales_on_varied_rects() {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
-                draw::draw_scene(ui.painter(), &cam, &scene, &world, r);
+                draw::draw_scene(ui.painter(), &cam, &scene, &world, r, None);
             });
             let shapes = core::mem::take(&mut out.shapes);
             let prims = ctx.tessellate(shapes, out.pixels_per_point);
@@ -626,19 +702,660 @@ fn drag_from_panel_does_not_pan() {
     );
 }
 
-/// 点列表里的天体：相机飞到合适位置。
+/// 点列表里的天体 / 右键星体：相机贴到天体跟前，而不是远远看着一个点。
 #[test]
-fn focus_body_frames_target_and_sun() {
-    let mut app = SolarApp::new_headless();
+fn focus_body_zooms_onto_the_body() {
+    let world = World::new();
+    let jupiter = world.body("jupiter");
     let r = rect();
-    app.focus_body(Vec3::new(5.203, 0.0, 0.0), r, 264.0); // 木星
+    let mut app = SolarApp::new_headless();
+    app.focus_body(jupiter.pos(), r, 264.0);
     let c = app.camera_state();
     assert!(
-        c.fly_target.x > 0.0 && c.fly_target.x < 5.203,
-        "fly_target.x = {}",
-        c.fly_target.x
+        (c.fly_target - jupiter.pos()).length() < 1e-9,
+        "注视点应就是天体本身: {:?} vs {:?}",
+        c.fly_target,
+        jupiter.pos()
     );
-    assert!(c.fly_dist.is_finite() && c.fly_dist > 0.0);
+
+    // 距离应让真实半径占半高的 FOCUS_VIEW_FRAC
+    let r_true = jupiter.rkm / crate::world::AU_KM;
+    let want = r_true / (crate::app::FOCUS_VIEW_FRAC * (camera::FOV_Y * 0.5).tan());
+    assert!(
+        (c.fly_dist - want).abs() < want * 1e-9,
+        "跳转距离 {:.3e} 应等于 {:.3e}",
+        c.fly_dist,
+        want
+    );
+
+    // 换算成角直径：米粒大的点变成半个屏高的球
+    let px = render3d::unit_sphere_radius_px(r_true, c.fly_dist, r.height() as f64);
+    let want_px = crate::app::FOCUS_VIEW_FRAC * r.height() as f64 * 0.5;
+    assert!(
+        (px - want_px).abs() < want_px * 0.02,
+        "木星半径应占半高 {:.1}px，实际 {px:.1}px",
+        want_px
+    );
+}
+
+/// 小卫星（半径十几公里）也得跳到跟前：允许比滚轮下限更近，但不进表面。
+#[test]
+fn focus_works_for_tiny_moons() {
+    let world = World::new();
+    let moon = world
+        .moons
+        .iter()
+        .min_by(|a, b| a.rkm.total_cmp(&b.rkm))
+        .expect("应有卫星");
+    let r = rect();
+    let mut app = SolarApp::new_headless();
+    app.focus_body(moon.pos(), r, 0.0);
+    let c = app.camera_state();
+    assert!(
+        c.fly_dist < camera::DIST_MIN,
+        "{} 的特写距离 {:.3e} 应比滚轮下限更近",
+        moon.name,
+        c.fly_dist
+    );
+    assert!(
+        c.fly_dist > moon.rkm / crate::world::AU_KM * 2.0,
+        "{} 不该跳进表面内部",
+        moon.name
+    );
+    let px = render3d::unit_sphere_radius_px(
+        moon.rkm / crate::world::AU_KM,
+        c.fly_dist,
+        r.height() as f64,
+    );
+    assert!(px > 40.0, "{} 应有 {px:.1}px 半径的特写", moon.name);
+}
+
+/// 特写距离（含比滚轮下限更近的）也必须能正常出图，不出现 NaN。
+#[test]
+fn close_up_render_is_finite() {
+    let world = World::new();
+    let scene = Scene::default();
+    for d in [5.7e-4, 1e-5, 1e-6] {
+        let cam = Camera::from_pose(Vec3::new(1.0, 0.0, 0.0), 2.30, 45.0_f64.to_radians(), d);
+        draw_only(&cam, &scene, &world);
+    }
+}
+
+/// 跳太阳要停在表面外一点点，跳恒星也不能停成一个点。
+#[test]
+fn focus_keeps_sun_and_stars_big() {
+    let world = World::new();
+    let r = rect();
+    let mut app = SolarApp::new_headless();
+    app.focus_body(Vec3::ZERO, r, 0.0);
+    let sun_dist = app.camera_state().fly_dist;
+    assert!(
+        sun_dist > camera::DIST_MIN && sun_dist < 0.2,
+        "太阳应贴脸: {sun_dist:.4} AU"
+    );
+
+    let star = world.stars.first().expect("应有恒星");
+    app.focus_body(star.pos(), r, 0.0);
+    let s = app.camera_state();
+    assert!((s.fly_target - star.pos()).length() < 1e-9);
+    // 恒星按 1 R☉ 画，距离与太阳同量级（1 R☉ 与太阳实际半径差 <1%）
+    assert!(
+        (s.fly_dist - sun_dist).abs() < sun_dist * 0.02,
+        "恒星跳转距离 {:.4} 应与太阳一致 {:.4}",
+        s.fly_dist,
+        sun_dist
+    );
+}
+
+/// 启动运镜：八大行星全景起步，按 `INTRO_SECS` 落到内太阳系视角。
+#[test]
+fn intro_starts_at_planets_and_lands_on_inner() {
+    let planets = Camera::dist_for_radius(crate::app::preset_radius("planets").unwrap());
+    let inner = Camera::dist_for_radius(crate::app::preset_radius("inner").unwrap());
+    let secs = crate::app::INTRO_SECS;
+    // 60fps 下的一帧与总帧数（按常量推导，改时长不用改测试）
+    let half = (secs * 30.0) as u32;
+    let full = (secs * 60.0).ceil() as u32 + 6;
+
+    let mut app = SolarApp::new_headless();
+    let c = app.camera_state();
+    assert!(
+        (c.dist - planets).abs() < 1e-9,
+        "启动应在八大行星视角: {} vs {}",
+        c.dist,
+        planets
+    );
+    assert!(c.flying, "启动时应处于运镜中");
+
+    let ctx = Context::default();
+    // 半程应仍在路上，且已明显推近
+    for i in 0..half {
+        frame_and_tessellate(&ctx, &mut app, i as f64 / 60.0);
+    }
+    let mid = app.camera_state().dist;
+    assert!(mid < planets && mid > inner, "半程时应在中途: {mid}");
+
+    // 跑满时长后必须已经到位
+    for i in half..full {
+        frame_and_tessellate(&ctx, &mut app, i as f64 / 60.0);
+    }
+    let end = app.camera_state();
+    assert!(!end.flying, "运镜应在 {secs} 秒内结束");
+    assert!(
+        (end.dist - inner).abs() < 1e-9,
+        "终点应是内太阳系: {}",
+        end.dist
+    );
+}
+
+/// 点预设要能接管启动运镜，不能等运镜跑完。
+#[test]
+fn preset_click_overrides_intro() {
+    let mut app = SolarApp::new_headless();
+    app.apply_preset("kuiper", rect());
+    let c = app.camera_state();
+    assert!(!c.tweening(), "预设应立刻取消启动运镜");
+    assert!((c.fly_dist - Camera::dist_for_radius(52.0)).abs() < 1e-9);
+}
+
+/* ============================ 八大行星轨道圆圈 ============================ */
+
+/// 启动即全开：所有显示开关默认打开，唯一默认关的是「光速演示」（它不是图层，是动画）。
+#[test]
+fn all_display_toggles_start_on() {
+    let s = Scene::default();
+    assert!(s.show_sky, "星空默认开");
+    assert!(s.show_membrane, "黄道膜默认开");
+    assert!(s.show_orbits, "轨道默认开");
+    assert!(s.show_labels, "标签默认开");
+    assert!(s.show_moons, "卫星默认开");
+    assert!(s.true_size, "真实大小默认开");
+    assert!(!s.light_on && s.light_t == 0.0, "光速演示默认关");
+}
+
+/// 轨道只有一层：「轨道」开关打开才画，关掉一根都没有；行星、矮行星共用这层。
+#[test]
+fn orbits_are_one_layer_behind_the_toggle() {
+    let world = World::new();
+    let r = rect();
+    let cam = Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), 4.05);
+    let base = Scene {
+        show_sky: false,
+        show_membrane: false,
+        ..Scene::default()
+    };
+    let orbit_lines = |scene: &Scene| {
+        draw::build_scene(&cam, scene, &world, r, 1.0)
+            .lines
+            .iter()
+            .filter(|v| (v.color[3] - 0.28).abs() < 1e-6)
+            .count()
+    };
+
+    let off = Scene {
+        show_orbits: false,
+        ..base
+    };
+    let on = Scene {
+        show_orbits: true,
+        ..base
+    };
+    assert_eq!(orbit_lines(&off), 0, "关掉开关不该有轨道线");
+    let n = world.bodies.iter().filter(|b| b.id != "sun").count();
+    assert!(
+        orbit_lines(&on) >= n * 2,
+        "开灯后应有 {n} 条天体轨道（每条至少 2 个顶点），实际 {}",
+        orbit_lines(&on)
+    );
+}
+
+/// 卫星轨道与行星轨道同一层：同一个「轨道」开关，加上「卫星」开关才画。
+#[test]
+fn moon_orbits_share_the_same_toggle() {
+    let world = World::new();
+    let r = rect();
+    let jupiter = world.body("jupiter");
+    let cam = Camera::from_pose(jupiter.pos(), 2.30, 45.0_f64.to_radians(), 0.01);
+    let moon_lines = |scene: &Scene| {
+        draw::build_scene(&cam, scene, &world, r, 1.0)
+            .lines
+            .iter()
+            .filter(|v| (v.color[3] - 0.16).abs() < 1e-6)
+            .count()
+    };
+    let base = Scene {
+        show_sky: false,
+        show_membrane: false,
+        show_moons: true,
+        show_orbits: true,
+        ..Scene::default()
+    };
+    assert!(moon_lines(&base) > 0, "木星附近应看到卫星轨道");
+    let orbits_off = Scene {
+        show_orbits: false,
+        ..base
+    };
+    assert_eq!(moon_lines(&orbits_off), 0, "关掉轨道开关，卫星轨道也没了");
+    let moons_off = Scene {
+        show_moons: false,
+        ..base
+    };
+    assert_eq!(moon_lines(&moons_off), 0, "关掉卫星开关，卫星轨道也没了");
+}
+
+/// 每颗行星都必须压在自己那条 1px 轨道线上——这正是"轨道和星星连到一起"的验收条件。
+///
+/// 用平均日距画正圆时火星会偏出约 0.14 AU（内景 ≈40px），这条用例专门盯着它。
+#[test]
+fn planet_sits_on_its_own_orbit_line() {
+    let world = World::new();
+    let r = rect();
+    let scene = Scene::default(); // 轨道开关默认打开
+    assert!(scene.show_orbits, "轨道线默认应可见");
+    for (tag, dist) in [("inner", 4.05), ("planets", 77.0)] {
+        let cam = Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), dist);
+        for b in world
+            .bodies
+            .iter()
+            .filter(|b| b.cat == crate::world::Cat::Planet)
+        {
+            // 屏外巨圆（水星视角下的海王星轨道）本来就不参与拾取，跳过
+            let r_px = b.dist / cam.au_per_px(&r);
+            if !(8.0..=3000.0).contains(&r_px) {
+                continue;
+            }
+            let Some(p) = cam.project(b.pos(), &r) else {
+                continue;
+            };
+            let hit = draw::orbit_at(&cam, &world, &scene, r, p, 3.0);
+            let got = hit.as_ref().map(|h| h.name.as_str());
+            assert_eq!(
+                got,
+                Some(b.name),
+                "[{tag}] {} 不在自己的轨道线上（光标处命中 {got:?}）",
+                b.name
+            );
+        }
+    }
+}
+
+/// 悬停轨道：命中对应天体；开关关掉时不拾取。
+#[test]
+fn orbit_hover_picks_the_right_body() {
+    let world = World::new();
+    let r = rect();
+    let cam = Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), 4.05);
+    let scene = Scene::default();
+    let earth = world
+        .bodies
+        .iter()
+        .find(|b| (b.dist - 1.0).abs() < 0.02)
+        .expect("数据里应有地球");
+
+    // 地球轨道上的点：应命中地球
+    let pts = earth
+        .elem
+        .expect("地球应有轨道要素")
+        .sample_orbit(720, crate::world::now_days());
+    // 取离地球当前位置最远的那个椭圆点（对侧），确保点到的不是行星本体
+    let far_pt = pts
+        .iter()
+        .copied()
+        .max_by(|a, b| a.distance(earth.pos()).total_cmp(&b.distance(earth.pos())))
+        .expect("椭圆应有采样点");
+    let on = cam.project(far_pt, &r).expect("地球轨道应在画面内");
+    let hit = draw::orbit_at(&cam, &world, &scene, r, on, 7.0).expect("应命中轨道");
+    assert_eq!(hit.name, "地球", "命中了 {} 而不是地球", hit.name);
+    assert!((hit.rgb[0] as i32 - earth.rgb[0] as i32).abs() <= 2);
+
+    // 稍微偏开 4px 仍算命中（容差内）
+    let off = on + Vec2::new(0.0, 4.0);
+    assert!(
+        draw::orbit_at(&cam, &world, &scene, r, off, 7.0).is_some(),
+        "4px 内应仍算贴合"
+    );
+
+    // 画布正中（太阳）离所有轨道都远
+    assert!(
+        draw::orbit_at(&cam, &world, &scene, r, r.center(), 7.0).is_none(),
+        "太阳中心不该命中任何轨道"
+    );
+
+    // 开关关掉：线不画，也不该拾取
+    let hidden = Scene {
+        show_orbits: false,
+        ..Scene::default()
+    };
+    assert!(draw::orbit_at(&cam, &world, &hidden, r, on, 7.0).is_none());
+}
+
+/// 超巨圆（半径两万像素、圆心在屏幕外）也要能悬停：以前被 `6..=3*画布` 的半径筛子丢掉。
+#[test]
+fn giant_orbit_is_still_hoverable() {
+    let world = World::new();
+    let r = rect();
+    let scene = Scene::default();
+    let neptune = world.body("neptune");
+
+    // 选距离让海王星轨道在屏幕上约 20000px（绘制 LOD 内、远大于一屏）
+    let target_r_px = 20_000.0;
+    let au_px = neptune.dist / target_r_px; // AU/px
+    let dist = au_px * f64::from(r.height()) / (2.0 * (camera::FOV_Y * 0.5).tan());
+    let cam = Camera::from_pose(neptune.pos(), 2.30, 45.0_f64.to_radians(), dist);
+
+    let r_px = neptune.dist / cam.au_per_px(&r);
+    assert!(
+        r_px > 3.0 * f64::from(r.width()),
+        "用例应落在「远超一屏」的区间，实际 {r_px}px"
+    );
+    assert!(
+        r_px <= 40_000.0,
+        "但必须仍在绘制 LOD 内，否则本来就不画：{r_px}px"
+    );
+
+    // 海王星压在自己的轨道上，所以画面正中就该命中这条轨道
+    let center = cam.project(neptune.pos(), &r).expect("海王星应在画面内");
+    let hit =
+        draw::orbit_at(&cam, &world, &scene, r, center, 7.0).expect("巨圆穿过光标时必须能命中");
+    assert_eq!(hit.name, "海王星", "命中了 {} 而不是海王星", hit.name);
+}
+
+/// 亚像素小圆（屏幕上只有几像素）也要能悬停：以前半径小于 6px 一律不拾取。
+#[test]
+fn tiny_orbit_is_still_hoverable() {
+    let world = World::new();
+    let r = rect();
+    let scene = Scene::default();
+    let earth = world.body("earth");
+    let moon = world
+        .moons
+        .iter()
+        .find(|m| m.parent == "earth")
+        .expect("数据里应有月球");
+
+    // 选距离让月球轨道在屏幕上约 3px（绘制 LOD 下限 1.5px 之上，旧拾取下限 6px 之下）
+    let target_r_px = 3.0;
+    let au_px = moon.a / target_r_px;
+    let dist = au_px * f64::from(r.height()) / (2.0 * (camera::FOV_Y * 0.5).tan());
+    let cam = Camera::from_pose(earth.pos(), 2.30, 45.0_f64.to_radians(), dist);
+
+    let r_px = moon.a / cam.au_per_px(&r);
+    assert!(
+        (1.5..6.0).contains(&r_px),
+        "用例应落在亚像素区间，实际 {r_px}px"
+    );
+
+    let center = cam.project(earth.pos(), &r).expect("地球应在画面内");
+    // 月球轨道半径 ≈ r_px，取正右方那一点（离月球本体最远，避免命中月球标记）
+    let probe = center + Vec2::new(r_px as f32, 0.0);
+    let hit =
+        draw::orbit_at(&cam, &world, &scene, r, probe, 7.0).expect("小圆穿过光标时必须能命中");
+    assert_eq!(hit.name, "月球", "命中了 {} 而不是月球轨道", hit.name);
+}
+
+/* ============================ 立体坐标系 ============================ */
+
+/// 三根世界轴的屏幕朝向：单位长、互不相同；俯视时 +Z 朝屏幕上方。
+#[test]
+fn gizmo_axes_follow_camera_pose() {
+    let r = rect();
+    let cam = Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), 4.05);
+    let g = draw::gizmo(&cam, r);
+
+    assert!(g.rect.max.x <= r.max.x + 0.5 && g.rect.max.y <= r.max.y + 0.5);
+    for ax in &g.axes {
+        assert!(
+            (ax.dir.length() - 1.0).abs() < 1e-4,
+            "{} 轴方向向量应为单位长: {:?}",
+            ax.label,
+            ax.dir
+        );
+    }
+    // 45° 俯视：北天极（+Z）应指向屏幕上方（y 为负）
+    assert!(
+        g.axes[2].dir.y < -0.2,
+        "俯视时 +Z 应朝上: {:?}",
+        g.axes[2].dir
+    );
+    // 三个方向两两不重合
+    for i in 0..3 {
+        for j in (i + 1)..3 {
+            assert!(
+                (g.axes[i].dir - g.axes[j].dir).length() > 0.2,
+                "轴 {} 与 {} 屏幕方向重合",
+                g.axes[i].label,
+                g.axes[j].label
+            );
+        }
+    }
+    assert!(g.scale_au > 0.0 && g.scale_au.is_finite());
+}
+
+/// 拾取：轴上的点落在该轴上，圆心是原点，部件外不拾取。
+#[test]
+fn gizmo_pick_maps_to_world_axes() {
+    let r = rect();
+    let cam = Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), 4.05);
+    let g = draw::gizmo(&cam, r);
+
+    for (i, ax) in g.axes.iter().enumerate() {
+        let p = g.center + ax.dir * 20.0;
+        let w = draw::gizmo_pick(&g, p).unwrap_or_else(|| panic!("{} 轴应可拾取", ax.label));
+        // 落在该轴上：其余两维为 0，且距离在本帧格距以内
+        let mut comps = [w.x, w.y, w.z];
+        comps[i] = 0.0;
+        assert!(
+            comps.iter().all(|c| c.abs() < 1e-9),
+            "{} 轴拾取串轴: {w:?}",
+            ax.label
+        );
+        let mag = [w.x, w.y, w.z][i].abs();
+        assert!(
+            mag > 0.0 && mag <= g.scale_au * 1.0001,
+            "{} 轴量程异常: {mag} vs {}",
+            ax.label,
+            g.scale_au
+        );
+    }
+
+    assert_eq!(draw::gizmo_pick(&g, g.center), Some(Vec3::ZERO));
+    assert!(draw::gizmo_pick(&g, r.center()).is_none(), "部件外不该拾取");
+    let corner = g.rect.min + Vec2::new(12.0, 12.0);
+    assert!(
+        draw::gizmo_pick(&g, corner).is_none(),
+        "离轴远的角落不该拾取"
+    );
+}
+
+/// 点击坐标系 → 注视点滑到该世界坐标。
+#[test]
+fn gizmo_click_moves_camera_target() {
+    let r = rect();
+    let mut app = SolarApp::new_headless();
+    let g = draw::gizmo(&app.camera_state(), r);
+    let p = g.center + g.axes[1].dir * 30.0; // +Y 轴
+    let want = draw::gizmo_pick(&g, p).expect("应命中 +Y 轴");
+
+    assert!(app.gizmo_jump(r, p));
+    let ctx = Context::default();
+    for i in 0..120 {
+        frame_and_tessellate(&ctx, &mut app, i as f64 / 60.0);
+    }
+    let c = app.camera_state();
+    assert!(
+        (c.target - want).length() < 1e-9,
+        "注视点没到位: {:?} vs {want:?}",
+        c.target
+    );
+    assert!(!c.flying);
+}
+
+/* ============================ 星体右键跳转 ============================ */
+
+/// 绘制层交出可点目标：每个画出来的天体至少有一个命中框。
+#[test]
+fn scene_exposes_hit_targets() {
+    let world = World::new();
+    let scene = Scene::default();
+    let r = rect();
+    let cam = Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), 4.05);
+    let ctx = Context::default();
+    let input = RawInput {
+        screen_rect: Some(r),
+        ..Default::default()
+    };
+    let mut hits = Vec::new();
+    let mut out = ctx.run_ui(input, |ui| {
+        hits = draw::draw_scene(ui.painter(), &cam, &scene, &world, r, None);
+    });
+    out.textures_delta.clear();
+
+    let earth = world
+        .bodies
+        .iter()
+        .find(|b| (b.dist - 1.0).abs() < 0.02)
+        .expect("应有地球");
+    let hit = hits
+        .iter()
+        .find(|h| h.name == earth.name)
+        .unwrap_or_else(|| panic!("{} 应有命中框", earth.name));
+    assert!(
+        (hit.world - earth.pos()).length() < 1e-9,
+        "命中框指向的世界坐标应是天体本身"
+    );
+    assert!(!hits.is_empty());
+}
+
+/// 同名目标有标签框和标记框时，取面积更小的那个（标签优先）。
+#[test]
+fn hit_at_prefers_smaller_box() {
+    let mk = |half: f32, pri: i32| draw::HitTarget {
+        rect: Rect::from_center_size(egui::pos2(100.0, 100.0), egui::vec2(half * 2.0, half * 2.0)),
+        marker: egui::pos2(100.0, 100.0),
+        world: Vec3::ZERO,
+        name: "x".into(),
+        rgb: [255, 255, 255],
+        pri,
+    };
+    let hits = [mk(40.0, 1), mk(8.0, 2)];
+    let h = draw::hit_at(&hits, egui::pos2(102.0, 101.0)).expect("应命中");
+    assert_eq!(h.pri, 2, "应取小框（标签）");
+    assert!(draw::hit_at(&hits, egui::pos2(300.0, 300.0)).is_none());
+}
+
+/// 右键点标签 → 相机飞到该天体（注视点落在天体与太阳的中点）。
+#[test]
+fn right_click_label_jumps_to_body() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    for i in 0..4 {
+        frame_events(&ctx, &mut app, i as f64 / 60.0, Vec::new());
+    }
+
+    let panels = app.panel_rects().to_vec();
+    let (point, world) = {
+        let hit = app
+            .hits()
+            .iter()
+            .find(|h| h.name == "地球" && !panels.iter().any(|p| p.contains(h.rect.center())))
+            .expect("地球的标签应可点且不在面板下");
+        (hit.rect.center(), hit.world)
+    };
+
+    let press = |p: Pos2, down: bool| {
+        vec![
+            egui::Event::PointerMoved(p),
+            egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Secondary,
+                pressed: down,
+                modifiers: Default::default(),
+            },
+        ]
+    };
+    frame_events(&ctx, &mut app, 5.0 / 60.0, press(point, true));
+    frame_events(&ctx, &mut app, 6.0 / 60.0, press(point, false));
+
+    let c = app.camera_state();
+    let want = world;
+    assert!(
+        (c.fly_target - want).length() < 1e-9,
+        "右键应跳到天体: fly_target={:?} want={want:?}",
+        c.fly_target
+    );
+    assert!(c.flying, "应处于飞行中");
+    // 地球半径 6371 km，跳过去应该是特写（几十像素以上的球），不是远处一个点
+    assert!(
+        c.fly_dist < 0.01,
+        "跳到地球应贴到 0.01 AU 以内，实际 {:.4} AU",
+        c.fly_dist
+    );
+}
+
+/// 右键拖拽仍是平移，不触发跳转。
+#[test]
+fn right_drag_still_pans() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    for i in 0..4 {
+        frame_events(&ctx, &mut app, i as f64 / 60.0, Vec::new());
+    }
+    let panels = app.panel_rects().to_vec();
+    let (point, _) = {
+        let hit = app
+            .hits()
+            .iter()
+            .find(|h| h.name == "地球" && !panels.iter().any(|p| p.contains(h.rect.center())))
+            .expect("地球的标签应可点");
+        (hit.rect.center(), hit.world)
+    };
+    let t0 = app.camera_state().target;
+    let ft0 = app.camera_state().fly_target;
+    frame_events(
+        &ctx,
+        &mut app,
+        5.0 / 60.0,
+        vec![
+            egui::Event::PointerMoved(point),
+            egui::Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+        ],
+    );
+    frame_events(
+        &ctx,
+        &mut app,
+        6.0 / 60.0,
+        vec![egui::Event::PointerMoved(point + Vec2::new(60.0, 0.0))],
+    );
+    frame_events(
+        &ctx,
+        &mut app,
+        7.0 / 60.0,
+        vec![egui::Event::PointerButton {
+            pos: point + Vec2::new(60.0, 0.0),
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: Default::default(),
+        }],
+    );
+    let c = app.camera_state();
+    assert!(
+        (c.target - t0).length() > 1e-9,
+        "右键拖拽应平移: {:?} -> {:?}",
+        t0,
+        c.target
+    );
+    assert!(
+        (c.fly_target - ft0).length() < 1e-9,
+        "拖拽不该触发跳转（fly_target 应保持不变）: {:?} -> {:?}",
+        ft0,
+        c.fly_target
+    );
+    assert!(!c.tweening(), "拖拽不该启动跳转运镜");
 }
 
 /// 缩放锚点：缩放后投影仍在光标附近。
@@ -876,8 +1593,8 @@ fn true_size_marks_preserve_radius_order() {
         "地球标记应大于谷神星: {earth_m} vs {ceres_m}"
     );
     assert!(
-        sun_m <= 2.4 && ceres_m >= 0.4,
-        "标记范围应落在 0.4~2.4px: {sun_m}, {ceres_m}"
+        (1.0..=3.3).contains(&sun_m) && (0.9..=1.8).contains(&ceres_m),
+        "标记范围应落在 1.0~3.3px（太阳满标）: {sun_m}, {ceres_m}"
     );
 }
 

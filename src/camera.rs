@@ -2,14 +2,40 @@
 //!
 //! 坐标系：日心黄道，Z 轴指向黄道北。俯仰 ±89.9°（顶视 = 90°，不越过极点翻转）。
 
+use std::f64::consts::{PI, TAU};
+
 use eframe::egui;
 
 use crate::linalg::{Mat4, Vec3};
 
 pub const FOV_Y: f64 = 50.0_f64.to_radians();
 /// 距离上下界（AU）：太阳表面 ~ 银河系地标
+///
+/// `DIST_MIN` 是**滚轮缩放**的下限（0.001 AU ≈ 15 万 km，还在所有行星外面）；
+/// `DIST_NEAR_MIN` 是**特写跳转**的绝对下限，只用来防 0——小卫星半径只有十几公里，
+/// 想贴脸就必须允许比滚轮更深。
 pub const DIST_MIN: f64 = 0.001;
+pub const DIST_NEAR_MIN: f64 = 1e-7;
 pub const DIST_MAX: f64 = 3e5 * crate::world::LY_AU;
+/// 俯仰限位（±89.9°）
+pub const PITCH_LIMIT: f64 = 89.9_f64.to_radians();
+
+/// 定时运镜的起止位姿与进度（[`Camera::tween_to`] 用）。
+///
+/// 与指数趋近的 `fly_*` 并存：定时运镜优先级更高，跑完或被打断后交还控制。
+#[derive(Clone, Copy, Debug)]
+struct Tween {
+    from_target: Vec3,
+    from_yaw: f64,
+    from_pitch: f64,
+    from_dist: f64,
+    to_target: Vec3,
+    to_yaw: f64,
+    to_pitch: f64,
+    to_dist: f64,
+    elapsed: f64,
+    duration: f64,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Camera {
@@ -28,6 +54,8 @@ pub struct Camera {
     pub fly_target: Vec3,
     /// 飞行中（面板/自测用）
     pub flying: bool,
+    /// 定时运镜（启动推镜等固定时长的镜头）
+    tween: Option<Tween>,
 }
 
 impl Default for Camera {
@@ -50,6 +78,7 @@ impl Camera {
             fly_dist: dist,
             fly_target: target,
             flying: false,
+            tween: None,
         }
     }
 
@@ -93,6 +122,26 @@ impl Camera {
 
     /// 世界坐标 → 屏幕像素（含视锥剔除）。`rect` 为画布矩形（points）。
     pub fn project(&self, world: Vec3, rect: &egui::Rect) -> Option<egui::Pos2> {
+        let p = self.project_raw(world, rect)?;
+        // 允许稍出屏（标签避让需要），超出 2 倍视口就丢弃
+        let margin_x = rect.width() * 1.0;
+        let margin_y = rect.height() * 1.0;
+        if p.x < rect.min.x - margin_x
+            || p.x > rect.max.x + margin_x
+            || p.y < rect.min.y - margin_y
+            || p.y > rect.max.y + margin_y
+        {
+            return None;
+        }
+        Some(p)
+    }
+
+    /// 同上，但不做"出屏太远"的裁剪——只挡相机后方与非法值。
+    ///
+    /// 轨道拾取需要它：几千像素半径的巨圆，夹住光标的那个线段的端点往往在
+    /// 视口外一两个屏幕处，用 [`Self::project`] 会把整段丢掉，于是"画得出来、
+    /// 悬停不亮"。
+    pub fn project_raw(&self, world: Vec3, rect: &egui::Rect) -> Option<egui::Pos2> {
         let aspect = rect.width() as f64 / rect.height().max(1.0) as f64;
         let clip = self.view_proj(aspect).transform_point(world);
         // clip 已除 w：x/y ∈ [-1,1] 在画面内；z<0 在相机后方
@@ -102,16 +151,6 @@ impl Camera {
         let sx = rect.min.x as f64 + (clip.x * 0.5 + 0.5) * rect.width() as f64;
         let sy = rect.min.y as f64 + (0.5 - clip.y * 0.5) * rect.height() as f64;
         if !sx.is_finite() || !sy.is_finite() {
-            return None;
-        }
-        // 允许稍出屏（标签避让需要），超出 2 倍视口就丢弃
-        let margin_x = rect.width() as f64 * 1.0;
-        let margin_y = rect.height() as f64 * 1.0;
-        if sx < rect.min.x as f64 - margin_x
-            || sx > rect.max.x as f64 + margin_x
-            || sy < rect.min.y as f64 - margin_y
-            || sy > rect.max.y as f64 + margin_y
-        {
             return None;
         }
         Some(egui::pos2(sx as f32, sy as f32))
@@ -135,16 +174,88 @@ impl Camera {
 
     /// 平滑飞行到位姿（可被用户输入打断）。
     pub fn fly_to(&mut self, target: Vec3, yaw: f64, pitch: f64, dist: f64) {
+        self.tween = None;
         self.fly_target = target;
         self.fly_yaw = yaw;
-        self.fly_pitch = pitch.clamp(-89.9_f64.to_radians(), 89.9_f64.to_radians());
+        self.fly_pitch = pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
         self.fly_dist = dist.clamp(DIST_MIN, DIST_MAX);
         self.flying = true;
     }
 
-    /// 每帧指数趋近；返回是否仍在飞行。
+    /// 特写跳转：允许比滚轮缩放下限更近（小行星/卫星只有十几公里半径），
+    /// 绝对下限 `DIST_NEAR_MIN` 只防 0。
+    pub fn fly_to_close(&mut self, target: Vec3, yaw: f64, pitch: f64, dist: f64) {
+        self.tween = None;
+        self.fly_target = target;
+        self.fly_yaw = yaw;
+        self.fly_pitch = pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
+        self.fly_dist = dist.clamp(DIST_NEAR_MIN, DIST_MAX);
+        self.flying = true;
+    }
+
+    /// 定时运镜：在 `duration` 秒内从当前位姿插值到目标位姿，到时精确落位。
+    ///
+    /// 与 [`Self::fly_to`] 的指数趋近不同，这里时长固定、终点可预测，专门用于
+    /// 启动时「八大行星全景 → 内太阳系」这类一次性镜头。距离按对数插值（缩放的
+    /// 视觉速度均匀），朝向按最短弧旋转。
+    pub fn tween_to(&mut self, target: Vec3, yaw: f64, pitch: f64, dist: f64, duration: f64) {
+        let to_pitch = pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
+        let to_dist = dist.clamp(DIST_MIN, DIST_MAX);
+        // yaw 走最短弧，避免为了 2π 的整数倍绕一大圈
+        let mut dyaw = (yaw - self.yaw).rem_euclid(TAU);
+        if dyaw > PI {
+            dyaw -= TAU;
+        }
+        self.tween = Some(Tween {
+            from_target: self.target,
+            from_yaw: self.yaw,
+            from_pitch: self.pitch,
+            from_dist: self.dist,
+            to_target: target,
+            to_yaw: self.yaw + dyaw,
+            to_pitch,
+            to_dist,
+            elapsed: 0.0,
+            duration: duration.max(1e-3),
+        });
+        self.flying = true;
+    }
+
+    /// 是否正在定时运镜。
+    #[allow(dead_code)]
+    pub fn tweening(&self) -> bool {
+        self.tween.is_some()
+    }
+
+    /// 每帧推进：先跑定时运镜，其次是指数趋近飞行；返回是否仍在运动。
     #[must_use]
     pub fn smooth(&mut self, dt: f64) -> bool {
+        if let Some(mut t) = self.tween.take() {
+            t.elapsed = (t.elapsed + dt.max(0.0)).min(t.duration);
+            let p = (t.elapsed / t.duration).clamp(0.0, 1.0);
+            if p >= 1.0 {
+                // 精确落位，不留浮点残差
+                self.yaw = t.to_yaw;
+                self.pitch = t.to_pitch;
+                self.dist = t.to_dist;
+                self.target = t.to_target;
+                self.sync_fly_goal();
+                self.flying = false;
+                return false;
+            }
+            // smootherstep：起步与收尾都没有速度突变
+            let e = p * p * p * (p * (p * 6.0 - 15.0) + 10.0);
+            self.yaw = t.from_yaw + (t.to_yaw - t.from_yaw) * e;
+            self.pitch = t.from_pitch + (t.to_pitch - t.from_pitch) * e;
+            self.dist = t.from_dist * (t.to_dist / t.from_dist).powf(e);
+            self.target = Vec3::new(
+                t.from_target.x + (t.to_target.x - t.from_target.x) * e,
+                t.from_target.y + (t.to_target.y - t.from_target.y) * e,
+                t.from_target.z + (t.to_target.z - t.from_target.z) * e,
+            );
+            self.tween = Some(t);
+            return true;
+        }
         if !self.flying {
             return false;
         }
@@ -169,8 +280,17 @@ impl Camera {
         self.flying
     }
 
-    /// 用户手动接管：中断飞行，立即按当前值继续。
+    /// 把平滑目标同步到当前位姿（运镜结束/被打断后保持状态自洽）。
+    fn sync_fly_goal(&mut self) {
+        self.fly_yaw = self.yaw;
+        self.fly_pitch = self.pitch;
+        self.fly_dist = self.dist;
+        self.fly_target = self.target;
+    }
+
+    /// 用户手动接管：中断飞行或运镜，立即按当前值继续。
     pub fn interrupt_fly(&mut self) {
+        self.tween = None;
         self.flying = false;
     }
 
@@ -178,7 +298,7 @@ impl Camera {
     pub fn rotate(&mut self, dyaw: f64, dpitch: f64) {
         self.interrupt_fly();
         self.yaw += dyaw;
-        self.pitch = (self.pitch + dpitch).clamp(-89.9_f64.to_radians(), 89.9_f64.to_radians());
+        self.pitch = (self.pitch + dpitch).clamp(-PITCH_LIMIT, PITCH_LIMIT);
     }
 
     /// 以光标为锚点缩放（f>1 拉近）。
@@ -190,7 +310,13 @@ impl Camera {
             1.0
         };
         let anchor = self.anchor_on_target_plane(screen, rect);
-        let new_dist = (self.dist / f).clamp(DIST_MIN, DIST_MAX);
+        // 已经在特写距离（比 DIST_MIN 更近）时，滚轮可以继续靠近，但不会一次弹回 15 万 km
+        let floor = if self.dist < DIST_MIN {
+            (self.dist * 0.5).max(DIST_NEAR_MIN)
+        } else {
+            DIST_MIN
+        };
+        let new_dist = (self.dist / f).clamp(floor, DIST_MAX);
         let actual = self.dist / new_dist;
         // 保持锚点在屏幕同处：注视点朝锚点按比例收放
         self.target = anchor + (self.target - anchor) * (1.0 / actual);
@@ -282,6 +408,47 @@ mod tests {
         let mut c = Camera::default();
         c.rotate(0.0, 10.0);
         assert!(c.pitch <= 89.9_f64.to_radians() + 1e-9);
+    }
+
+    #[test]
+    fn tween_lands_exactly_at_end_of_duration() {
+        let mut c = Camera::default();
+        let (y0, d0) = (c.yaw, c.dist);
+        c.tween_to(Vec3::ZERO, y0 + 0.4, c.pitch, d0 * 20.0, 0.5);
+        // 半程：还在路上，不能提前到位
+        let _ = c.smooth(0.25);
+        assert!(c.flying && c.tweening());
+        assert!(c.dist > d0 && c.dist < d0 * 20.0, "半程 dist={}", c.dist);
+        // 再半秒：精确落位
+        let _ = c.smooth(0.25);
+        assert!(!c.flying && !c.tweening());
+        assert!((c.dist - d0 * 20.0).abs() < 1e-12 * d0 * 20.0);
+        assert!((c.yaw - (y0 + 0.4)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn tween_is_cancelled_by_manual_input() {
+        let mut c = Camera::default();
+        c.tween_to(Vec3::ZERO, 1.0, 0.5, 60.0, 1.0);
+        let _ = c.smooth(0.1);
+        let d = c.dist;
+        c.rotate(0.01, 0.0);
+        assert!(!c.tweening() && !c.flying);
+        let _ = c.smooth(0.5);
+        assert!((c.dist - d).abs() < 1e-12, "中断后不该再被运镜带动");
+    }
+
+    #[test]
+    fn fly_to_replaces_running_tween() {
+        let mut c = Camera::default();
+        c.tween_to(Vec3::ZERO, 1.0, 0.5, 60.0, 1.0);
+        c.fly_to(Vec3::new(9.5, 0.0, 0.0), 1.0, 0.2, 5.0);
+        assert!(!c.tweening());
+        for _ in 0..200 {
+            let _ = c.smooth(0.033);
+        }
+        assert!(!c.flying);
+        assert!((c.dist - 5.0).abs() < 1e-6);
     }
 
     #[test]

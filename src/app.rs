@@ -43,15 +43,57 @@ pub fn preset_radius(key: &str) -> Option<f64> {
         .map(|(_, _, r)| *r)
 }
 
+/// 启动运镜：从当前（八大行星全景）位姿在 [`INTRO_SECS`] 秒内推到内太阳系。
+///
+/// 只改距离、不动朝向，视觉上就是一次推镜。用户一拖一动就会打断它：
+/// `rotate` / `zoom_at` / `pan_pixels` / `apply_preset` 都会先清掉运镜。
+fn start_intro(camera: &mut Camera) {
+    let radius = preset_radius("inner").unwrap_or(1.6);
+    camera.tween_to(
+        camera.target,
+        camera.yaw,
+        camera.pitch,
+        Camera::dist_for_radius(radius),
+        INTRO_SECS,
+    );
+}
+
+/// 启动运镜时长（秒）：八大行星全景 → 内太阳系。
+///
+/// 这是唯一的调速旋钮——改这一个数即可，0.5～3 秒都是合理区间。
+pub const INTRO_SECS: f64 = 2.0;
+
+/// 跳转到天体时，它的**真实半径**占画面半高的比例（0.16 → 直径约 1/3 屏高）。
+///
+/// 想更贴脸就调大（0.3 已经贴到表面），想留点上下文就调小（0.08）。
+pub const FOCUS_VIEW_FRAC: f64 = 0.16;
+
+/// 没有真实半径的目标（探测器这类点目标）跳到多近：0.05 AU。
+const FOCUS_POINT_DIST: f64 = 0.05;
+
 pub struct SolarApp {
     world: World,
     camera: Camera,
     scene: Scene,
     panel_rects: Vec<Rect>,
+    /// 上一帧的可点目标（标签/标记）。立即模式下输入早于绘制，跳转命中要晚一帧。
+    hits: Vec<draw::HitTarget>,
     list_open: bool,
     light_speed: f64,
     /// 自测模式：环境变量 `FAKE_SELFTEST=<preset>` 时，按帧序自动点击预设并退出。
     selftest: Option<(String, u32)>,
+}
+
+/// 启动位姿：八大行星全景，观察角沿用默认（斜 45° 俯视）。
+fn intro_start_camera() -> Camera {
+    let base = Camera::default();
+    let radius = preset_radius("planets").unwrap_or(30.5);
+    Camera::from_pose(
+        base.target,
+        base.yaw,
+        base.pitch,
+        Camera::dist_for_radius(radius),
+    )
 }
 
 impl SolarApp {
@@ -64,11 +106,15 @@ impl SolarApp {
 
     /// 不依赖 `eframe::CreationContext` 的构造器，供无头单元测试使用。
     pub fn new_headless() -> Self {
+        let mut camera = intro_start_camera();
+        // 启动运镜：从八大行星全景推近到内太阳系，画面里只做推镜不改朝向
+        start_intro(&mut camera);
         Self {
             world: World::new(),
-            camera: Camera::default(),
+            camera,
             scene: Scene::default(),
             panel_rects: Vec::new(),
+            hits: Vec::new(),
             list_open: true,
             light_speed: 1e6,
             selftest: None,
@@ -106,22 +152,65 @@ impl SolarApp {
         }
     }
 
-    /// 聚焦天体：注视点移到天体与太阳的中点，距离框住两者。
+    /// 聚焦天体：注视点直接落在天体征上，相机距离按它的**真实半径**反推，
+    /// 让天体占画面半高的 `FOCUS_VIEW_FRAC`——跳过去就是一张特写，而不是远远看着一个点。
     pub fn focus_body(&mut self, pos: Vec3, _rect: Rect, _right_inset: f32) {
-        let d = pos.length();
-        if d == 0.0 {
-            self.apply_preset("inner", _rect);
-            return;
-        }
-        let dist = Camera::dist_for_radius(d * 0.55);
+        let r_look = self.look_radius_au(pos);
+        let dist = if r_look > 0.0 {
+            // 13.4 个半径开外：球面明显占屏，又不至于穿进表面
+            (r_look / (FOCUS_VIEW_FRAC * (crate::camera::FOV_Y * 0.5).tan())).max(r_look * 2.2)
+        } else {
+            FOCUS_POINT_DIST
+        };
         self.camera
-            .fly_to(pos * 0.5, self.camera.yaw, self.camera.pitch, dist);
+            .fly_to_close(pos, self.camera.yaw, self.camera.pitch, dist);
+    }
+
+    /// 天体"看起来有多大"的参考半径（AU）：有真实半径用真实值，
+    /// 恒星按 1 R☉ 估，探测器这类点目标返回 0（退回固定距离）。
+    fn look_radius_au(&self, pos: Vec3) -> f64 {
+        let at = |p: Vec3| p.distance(pos) < 1e-9;
+        if let Some(b) = self.world.bodies.iter().find(|b| at(b.pos())) {
+            return b.rkm / crate::world::AU_KM;
+        }
+        if let Some(m) = self.world.moons.iter().find(|m| at(m.pos())) {
+            return m.rkm / crate::world::AU_KM;
+        }
+        if self.world.stars.iter().any(|s| at(s.pos())) {
+            return crate::world::STAR_RADIUS_AU;
+        }
+        0.0
+    }
+
+    /// 立体坐标系点击：把注视点搬到该屏幕位置对应的世界坐标，保留观察角与距离。
+    ///
+    /// 点到部件外（或不在轴上）返回 false，什么都不做。
+    pub fn gizmo_jump(&mut self, rect: Rect, screen: Pos2) -> bool {
+        let giz = draw::gizmo(&self.camera, rect);
+        let Some(world) = draw::gizmo_pick(&giz, screen) else {
+            return false;
+        };
+        // 0.45s 滑过去：比瞬移好判断"我跳到哪儿了"
+        self.camera.tween_to(
+            world,
+            self.camera.yaw,
+            self.camera.pitch,
+            self.camera.dist,
+            0.45,
+        );
+        true
     }
 
     /// 暴露相机状态供测试断言。
     #[cfg(test)]
     pub fn camera_state(&self) -> Camera {
         self.camera
+    }
+
+    /// 上一帧的可点目标（测试断言用）。
+    #[cfg(test)]
+    pub fn hits(&self) -> &[draw::HitTarget] {
+        &self.hits
     }
 
     /// 暴露面板矩形供测试测量。
@@ -232,11 +321,46 @@ impl SolarApp {
         if self.scene.light_on {
             self.scene.light_t += f64::from(dt) * self.light_speed;
         }
-        let _ = self.camera.smooth(f64::from(dt));
+        // 掉帧（首帧建管线等）时不让运镜一步跨过大半段，单帧最多推进 0.1s
+        let _ = self.camera.smooth(f64::from(dt).min(0.1));
 
         // ---------- 画布 ----------
+        // 面板上方的光标不算画布悬停（否则轨道名牌会从面板底下冒出来）
+        let canvas_hover = if self.pointer_over_panel(hover) {
+            None
+        } else {
+            hover
+        };
+
+        // 立体坐标系：在轴上点一下 = 把注视点搬到那个世界坐标（0.45s 滑过去）
+        if let Some(p) = canvas_hover
+            && ui.input(|i| i.pointer.primary_clicked())
+        {
+            let _ = self.gizmo_jump(rect, p);
+        }
+
+        // 右键点星体（标签或标记）= 直接跳过去；右键拖拽仍然是平移，egui 自己区分
+        if let Some(p) = canvas_hover {
+            if draw::hit_at(&self.hits, p).is_some() {
+                // 可跳转的地方给个手型光标
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if ui.input(|i| i.pointer.secondary_clicked())
+                && let Some(world) = draw::hit_at(&self.hits, p).map(|h| h.world)
+            {
+                self.focus_body(world, rect, 0.0);
+            }
+        }
+
         let painter = ui.painter_at(rect);
-        draw::draw_scene(&painter, &self.camera, &self.scene, &self.world, rect);
+        self.hits = draw::draw_scene(
+            &painter,
+            &self.camera,
+            &self.scene,
+            &self.world,
+            rect,
+            canvas_hover,
+        );
         let _ = ui.interact(rect, ui.scope_id().with("canvas"), Sense::click_and_drag());
 
         // ---------- 浮动面板 ----------
@@ -245,6 +369,7 @@ impl SolarApp {
             camera,
             scene,
             panel_rects,
+            hits: _,
             list_open,
             light_speed,
             selftest: _,
@@ -360,10 +485,15 @@ impl SolarApp {
                             (&mut scene.show_moons, "卫星"),
                             (&mut scene.true_size, "真实大小"),
                         ] {
-                            if ui
-                                .selectable_label(*on, egui::RichText::new(label).size(12.0))
-                                .clicked()
-                            {
+                            let resp =
+                                ui.selectable_label(*on, egui::RichText::new(label).size(12.0));
+                            // 轨道线只有一层：开关管到底，含矮行星与卫星
+                            let resp = if label == "轨道" {
+                                resp.on_hover_text("行星/矮行星/卫星的轨道线，悬停可高亮并显示名字")
+                            } else {
+                                resp
+                            };
+                            if resp.clicked() {
                                 *on = !*on;
                             }
                         }
@@ -429,7 +559,8 @@ impl SolarApp {
                         return;
                     }
                     egui::ScrollArea::vertical()
-                        .max_height((rect.height() - 130.0).max(200.0))
+                        // 给右下角的立体坐标系留出位置
+                        .max_height((rect.height() - 300.0).max(200.0))
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             let mut groups: Vec<ListGroup> = Vec::new();

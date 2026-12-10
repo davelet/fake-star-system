@@ -16,6 +16,8 @@ use crate::linalg::Vec3;
 
 pub const AU_KM: f64 = 149_597_870.7;
 pub const LY_AU: f64 = 63_241.077_084;
+/// 恒星半径的占位值（1 R☉，AU）：数据里没有恒星半径，贴脸看时按太阳大小画。
+pub const STAR_RADIUS_AU: f64 = 0.00465;
 /// 光速，AU/秒
 pub const C_AU_PER_S: f64 = 1.0 / 499.004_784;
 /// J2000 历元（儒略日 2451545.0）对应的 Unix 日（2000-01-01 12:00 TT ≈ 946728000 s）

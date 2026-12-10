@@ -16,12 +16,14 @@ use crate::linalg::{Mat4, Vec3};
 
 /* ============================ 场景数据（每帧 CPU 构建） ============================ */
 
-/// 球体实例：pos_radius = 相机相对位置(AU) + 半径；color_emissive = rgb + 自发光权重
+/// 球体实例：pos_radius = 相机相对位置(AU) + 半径；color_emissive = rgb + 自发光权重；
+/// style_pad = 表面样式（0 纯色 / 1 地球型 / 2 岩石型 / 3 气态带纹），其余位留白。
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct SphereInstance {
     pub pos_radius: [f32; 4],
     pub color_emissive: [f32; 4],
+    pub style_pad: [f32; 4],
 }
 
 /// 线段顶点（土星环/光速圈，LineList）
@@ -95,8 +97,33 @@ impl SceneData {
         self.push_sphere_rel(rel, radius_au, rgb, emissive);
     }
 
+    /// 带表面样式的球体（`style` 见 [`SphereInstance::style_pad`]）。
+    pub fn push_sphere_styled(
+        &mut self,
+        world: Vec3,
+        radius_au: f64,
+        rgb: [u8; 3],
+        emissive: f32,
+        style: f32,
+    ) {
+        let rel = self.rel(world);
+        self.push_sphere_rel_styled(rel, radius_au, rgb, emissive, style);
+    }
+
     /// 已是相机相对坐标（天球装饰星用）。
     pub fn push_sphere_rel(&mut self, rel: [f32; 3], radius_au: f64, rgb: [u8; 3], emissive: f32) {
+        self.push_sphere_rel_styled(rel, radius_au, rgb, emissive, 0.0);
+    }
+
+    /// 已是相机相对坐标 + 表面样式。
+    pub fn push_sphere_rel_styled(
+        &mut self,
+        rel: [f32; 3],
+        radius_au: f64,
+        rgb: [u8; 3],
+        emissive: f32,
+        style: f32,
+    ) {
         self.spheres.push(SphereInstance {
             pos_radius: [rel[0], rel[1], rel[2], radius_au.max(0.0) as f32],
             color_emissive: [
@@ -105,6 +132,7 @@ impl SceneData {
                 rgb[2] as f32 / 255.0,
                 emissive.clamp(0.0, 1.0),
             ],
+            style_pad: [style.max(0.0), 0.0, 0.0, 0.0],
         });
     }
 
@@ -171,6 +199,7 @@ struct VsIn {
     @location(3) i_radius: f32,
     @location(4) i_color: vec3<f32>,
     @location(5) i_emissive: f32,
+    @location(6) i_style: f32,
 };
 
 struct VsOut {
@@ -179,6 +208,11 @@ struct VsOut {
     @location(1) color: vec3<f32>,
     @location(2) emissive: f32,
     @location(3) light_dir: vec3<f32>,
+    // 物体空间单位球坐标（程序化表面图案的域）
+    @location(4) obj: vec3<f32>,
+    // 视线方向（相机相对空间里相机在原点）
+    @location(5) view_dir: vec3<f32>,
+    @location(6) @interpolate(flat) style: f32,
 };
 
 @vertex
@@ -189,6 +223,14 @@ fn vs_main(in: VsIn) -> VsOut {
     out.normal = normalize(in.normal);
     out.color = in.i_color;
     out.emissive = in.i_emissive;
+    out.obj = in.pos;
+    out.style = in.i_style;
+    let wl = length(world);
+    if wl > 1e-20 {
+        out.view_dir = -world / wl;
+    } else {
+        out.view_dir = normalize(in.normal);
+    }
     // 每个天体单独算「指向太阳」的方向（太阳在世界原点）
     let sun_rel = u.camera.xyz;
     var ld = sun_rel - in.i_pos;
@@ -201,14 +243,132 @@ fn vs_main(in: VsIn) -> VsOut {
     return out;
 }
 
+/* ---- 程序化表面图案用的极简 3D 值噪声 ----
+   不贴纹理：图案直接由物体空间单位球坐标求值，
+   所以缩放/旋转/远近都不用管 UV 与资源加载。 */
+fn hash31(p: vec3<f32>) -> f32 {
+    var q = fract(p * 0.3183099 + vec3<f32>(0.71, 0.113, 0.419));
+    q = q * 17.0;
+    return fract(q.x * q.y * q.z * (q.x + q.y + q.z));
+}
+
+fn vnoise(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let c000 = hash31(i + vec3<f32>(0.0, 0.0, 0.0));
+    let c100 = hash31(i + vec3<f32>(1.0, 0.0, 0.0));
+    let c010 = hash31(i + vec3<f32>(0.0, 1.0, 0.0));
+    let c110 = hash31(i + vec3<f32>(1.0, 1.0, 0.0));
+    let c001 = hash31(i + vec3<f32>(0.0, 0.0, 1.0));
+    let c101 = hash31(i + vec3<f32>(1.0, 0.0, 1.0));
+    let c011 = hash31(i + vec3<f32>(0.0, 1.0, 1.0));
+    let c111 = hash31(i + vec3<f32>(1.0, 1.0, 1.0));
+    let x00 = mix(c000, c100, u.x);
+    let x10 = mix(c010, c110, u.x);
+    let x01 = mix(c001, c101, u.x);
+    let x11 = mix(c011, c111, u.x);
+    let y0 = mix(x00, x10, u.y);
+    let y1 = mix(x01, x11, u.y);
+    return mix(y0, y1, u.z);
+}
+
+fn fbm(p: vec3<f32>) -> f32 {
+    var v = 0.0;
+    var a = 0.5;
+    var q = p;
+    for (var i = 0; i < 4; i = i + 1) {
+        v = v + a * vnoise(q);
+        q = q * 2.03 + vec3<f32>(1.7, 9.2, 4.4);
+        a = a * 0.5;
+    }
+    return v;
+}
+
+/// 地球型：海陆 + 冰盖 + 云层。返回 sRGB 颜色。
+fn earth_surface(o: vec3<f32>) -> vec3<f32> {
+    let cont = fbm(o * 2.4 + vec3<f32>(11.3, 5.1, 9.7));
+    let land = smoothstep(0.495, 0.535, cont);
+    let ocean = mix(
+        vec3<f32>(0.035, 0.10, 0.26),
+        vec3<f32>(0.09, 0.24, 0.45),
+        smoothstep(0.30, 0.50, cont),
+    );
+    let green = vec3<f32>(0.11, 0.28, 0.09);
+    let dry = vec3<f32>(0.44, 0.37, 0.21);
+    let land_c = mix(green, dry, smoothstep(0.54, 0.72, cont));
+    var surf = mix(ocean, land_c, land);
+    // 冰盖：两极白
+    let ice = smoothstep(0.87, 0.97, abs(o.z));
+    surf = mix(surf, vec3<f32>(0.93, 0.96, 1.0), ice);
+    // 云：偏白的薄层
+    let cl = smoothstep(0.50, 0.70, fbm(o * 4.6 + vec3<f32>(31.0, 2.0, 17.0)));
+    surf = mix(surf, vec3<f32>(0.97, 0.98, 1.0), cl * 0.62);
+    return surf;
+}
+
+/// 岩石型：斑驳 + 陨石坑暗斑 + 极冠。
+fn rocky_surface(o: vec3<f32>, base: vec3<f32>) -> vec3<f32> {
+    let m1 = fbm(o * 4.6 + vec3<f32>(2.0, 9.0, 4.0));
+    let m2 = fbm(o * 13.0 + vec3<f32>(7.0, 1.0, 5.0));
+    var surf = base * (0.70 + 0.62 * m1) * (0.86 + 0.30 * m2);
+    // 坑：小而深的暗斑
+    let pit = smoothstep(0.62, 0.80, m2);
+    surf = surf * (1.0 - 0.30 * pit);
+    let ice = smoothstep(0.90, 0.99, abs(o.z));
+    surf = mix(surf, vec3<f32>(0.90, 0.93, 0.98), ice * 0.75);
+    return surf;
+}
+
+/// 气态型：纬度带纹 + 纬向拉伸的湍流。
+fn gas_surface(o: vec3<f32>, base: vec3<f32>) -> vec3<f32> {
+    // 湍流沿 z 拉长（气态行星的带纹是纬向的），再拿它去扰动正弦带纹
+    let turb = fbm(vec3<f32>(o.x * 2.2, o.y * 2.2, o.z * 8.5) + vec3<f32>(5.0, 3.0, 8.0));
+    let band = sin(o.z * 30.0 + 4.5 * turb + 1.6 * sin(o.z * 9.0));
+    let t = 0.5 + 0.5 * band;
+    // 暗带压深、亮带提亮，靠对比度而不是加亮度来"像"
+    var surf = mix(base * 0.70, base * 1.24, t);
+    surf = surf * (0.88 + 0.22 * turb);
+    return surf;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
     let light_dir = normalize(in.light_dir);
     let ndl = max(dot(n, light_dir), 0.0);
     let ambient = u.light_ambient.w;
-    var c = in.color * (ambient + (1.0 - ambient) * ndl);
-    // 自发光（太阳）：直接提亮到色值之上
+
+    let o = normalize(in.obj);
+    var surf = in.color;
+    var rim_c = vec3<f32>(0.0);
+    var rim_a = 0.0;
+
+    if in.style > 0.5 && in.style < 1.5 {
+        surf = earth_surface(o);
+        rim_c = vec3<f32>(0.30, 0.60, 1.0);
+        rim_a = 0.55;
+    } else if in.style > 1.5 && in.style < 2.5 {
+        surf = rocky_surface(o, in.color);
+        rim_c = in.color * 0.7;
+        rim_a = 0.18;
+    } else if in.style > 2.5 && in.style < 3.5 {
+        surf = gas_surface(o, in.color);
+        rim_c = in.color;
+        rim_a = 0.30;
+    }
+
+    // 有表面图案的天体（行星/卫星）抬高环境光：真实比例下夜面几乎全黑，
+    // 但这是一张"看球"的地图，暗面留一点轮廓才认得出是地球还是火星。
+    let amb = select(ambient, 0.30, in.style > 0.5);
+    var c = surf * (amb + (1.0 - amb) * ndl);
+
+    // 边缘辉光（大气/表面的散射感），只在受光侧明显
+    let v = normalize(in.view_dir);
+    let fres = pow(1.0 - max(dot(n, v), 0.0), 3.0);
+    c = c + rim_c * rim_a * fres * (0.20 + 0.80 * ndl);
+
+    // 自发光（太阳/装饰星）：直接提亮到色值之上
     c = mix(c, in.color * 1.35, in.emissive);
     return vec4<f32>(c, 1.0);
 }
@@ -261,9 +421,10 @@ struct Uniforms {
 // 径向淡出：R_IN 内全强度，R_OUT 外归零（须与 draw.rs 的 MEMBRANE_HALF_AU 协调）
 const R_IN: f32 = 130.0;
 const R_OUT: f32 = 2000.0;
-const BASE: f32 = 0.05;
-const BAND: f32 = 0.26;
-const PROX: f32 = 0.20;
+// 强度三档（整体调浅过一轮：原来 0.05/0.26/0.20 被反馈"颜色太深"）
+const BASE: f32 = 0.028;
+const BAND: f32 = 0.15;
+const PROX: f32 = 0.11;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -307,11 +468,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let t = eye_z / (0.22 * cam_dist);
     let prox = exp(-t * t);
 
-    // 近日轻微致密，给内太阳系一点方向感
-    let core = 0.5 * exp(-r / 260.0);
+    // 近日轻微致密，给内太阳系一点方向感（权重刻意压低，别把盘心染深）
+    let core = 0.35 * exp(-r / 260.0);
 
     let alpha = radial * (BASE + BAND * fresnel + PROX * prox * (0.35 + 0.65 * fresnel) + core * BASE);
-    return vec4<f32>(vec3<f32>(0.72, 0.82, 1.0), clamp(alpha, 0.0, 0.8));
+    return vec4<f32>(vec3<f32>(0.76, 0.85, 1.0), clamp(alpha, 0.0, 0.45));
 }
 "#;
 
@@ -522,7 +683,8 @@ impl GpuState {
                             2 => Float32x3,
                             3 => Float32,
                             4 => Float32x3,
-                            5 => Float32
+                            5 => Float32,
+                            6 => Float32
                         ],
                     }),
                 ],
