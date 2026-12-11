@@ -65,6 +65,10 @@ pub struct SceneData {
     pub lines: Vec<LineVertex>,
     /// 黄道膜顶点（恰好 6 个 = 两个三角形；空 = 本帧不画膜）
     pub membrane_verts: Vec<MembraneVertex>,
+    /// 光速盘顶点（恰好 6 个；空 = 本帧不画）。与黄道膜分开：不受 show_membrane 与近景剔除影响。
+    pub light_disk_verts: Vec<MembraneVertex>,
+    /// 光速盘半径（AU），经 uniform.camera.w 送进 shader；<=0 = 不画。
+    pub light_r: f64,
     pub width_px: u32,
     pub height_px: u32,
     /// 背景清屏色
@@ -81,6 +85,8 @@ impl SceneData {
             spheres: Vec::new(),
             lines: Vec::new(),
             membrane_verts: Vec::new(),
+            light_disk_verts: Vec::new(),
+            light_r: 0.0,
             width_px: width_px.max(1),
             height_px: height_px.max(1),
             clear: [0.02, 0.025, 0.045, 1.0],
@@ -178,6 +184,25 @@ impl SceneData {
         for i in [0usize, 1, 2, 0, 2, 3] {
             self.membrane_verts.push(MembraneVertex { pos: rel[i] });
         }
+    }
+
+    /// 光速盘：覆盖 ±`r_au` 的黄道面四边形，片元按到太阳的世界距离裁成圆盘。
+    /// 半径同时记进 `light_r` 供 shader 用；非有限/非正值直接忽略。
+    pub fn push_light_disk(&mut self, r_au: f64) {
+        if !r_au.is_finite() || r_au <= 0.0 {
+            return;
+        }
+        let corners = [
+            Vec3::new(-r_au, -r_au, 0.0),
+            Vec3::new(r_au, -r_au, 0.0),
+            Vec3::new(r_au, r_au, 0.0),
+            Vec3::new(-r_au, r_au, 0.0),
+        ];
+        let rel = corners.map(|c| self.rel(c));
+        for i in [0usize, 1, 2, 0, 2, 3] {
+            self.light_disk_verts.push(MembraneVertex { pos: rel[i] });
+        }
+        self.light_r = r_au;
     }
 }
 
@@ -476,6 +501,55 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// 光速演示：以太阳为心、半径 = 光已走距离的金黄色半透明圆盘。
+/// 半径经 `u.camera.w`（保留位）传入；外缘波前提亮，体现"光刚扫到这里"。
+/// 顶点是覆盖 ±半径的四边形，片元按世界距离裁出内切圆盘——半径再大也只多 6 个顶点。
+const LIGHT_DISK_WGSL: &str = r#"
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    light_ambient: vec4<f32>,
+    // xyz = 太阳的相机相对位置（= -eye），w = 光速盘半径(AU)
+    camera: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: Uniforms;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+};
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) rel: vec3<f32>,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    var out: VsOut;
+    out.clip = u.view_proj * vec4<f32>(in.pos, 1.0);
+    out.rel = in.pos;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let light_r = u.camera.w;
+    if (light_r <= 0.0) {
+        discard;
+    }
+    // 世界位置（盘在黄道面 z=0）：world = rel - sun_rel
+    let sun_rel = u.camera.xyz;
+    let world = in.rel - sun_rel;
+    let t = length(world.xy) / light_r;
+    if (t > 1.0) {
+        discard; // 圆外透明，四边形自动裁成内切圆盘
+    }
+    // 波前亮带：外缘 12% 提亮，盘内均匀淡金
+    let front = smoothstep(0.88, 1.0, t);
+    let gold = mix(vec3<f32>(1.0, 0.72, 0.22), vec3<f32>(1.0, 0.92, 0.58), front);
+    let alpha = 0.10 + 0.42 * front;
+    return vec4<f32>(gold, clamp(alpha, 0.0, 0.6));
+}
+"#;
+
 const BLIT_WGSL: &str = r#"
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
@@ -548,6 +622,7 @@ pub struct GpuState {
     sphere_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     membrane_pipeline: wgpu::RenderPipeline,
+    light_disk_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     uniform_bind: wgpu::BindGroup,
@@ -560,6 +635,7 @@ pub struct GpuState {
     line_buf: wgpu::Buffer,
     line_capacity: u32,
     membrane_buf: wgpu::Buffer,
+    light_disk_buf: wgpu::Buffer,
     color_tex: wgpu::Texture,
     color_view: wgpu::TextureView,
     depth_tex: wgpu::Texture,
@@ -583,6 +659,10 @@ impl GpuState {
         let membrane_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("membrane"),
             source: wgpu::ShaderSource::Wgsl(MEMBRANE_WGSL.into()),
+        });
+        let light_disk_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("light_disk"),
+            source: wgpu::ShaderSource::Wgsl(LIGHT_DISK_WGSL.into()),
         });
         let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("blit"),
@@ -784,6 +864,44 @@ impl GpuState {
             cache: None,
         });
 
+        // 光速盘：与黄道膜同布局/同几何格式，独立管线（不受膜的开关与近景剔除影响）。
+        let light_disk_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("light_disk_pipeline"),
+            layout: Some(&line_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &light_disk_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<MembraneVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &light_disk_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                depth_write_enabled: Some(false),
+                ..depth_state.clone()
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("blit_pipeline"),
             layout: Some(&blit_pipeline_layout),
@@ -849,6 +967,13 @@ impl GpuState {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // 光速盘同样固定 6 个顶点（半径经 uniform 传，几何只是覆盖 ±半径的四边形）
+        let light_disk_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("light_disk"),
+            size: 6 * std::mem::size_of::<MembraneVertex>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let (color_tex, color_view, depth_tex, depth_view) = Self::make_targets(device, 2, 2);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -864,6 +989,7 @@ impl GpuState {
             sphere_pipeline,
             line_pipeline,
             membrane_pipeline,
+            light_disk_pipeline,
             blit_pipeline,
             uniform_buf,
             uniform_bind,
@@ -876,6 +1002,7 @@ impl GpuState {
             line_buf,
             line_capacity,
             membrane_buf,
+            light_disk_buf,
             color_tex,
             color_view,
             depth_tex,
@@ -1008,7 +1135,7 @@ impl GpuState {
         sphere_count: u32,
         line_count: u32,
     ) {
-        // 顺序：不透明球体（写深度）→ 黄道膜（混合、被近处天体遮挡）→ 线（混合、同样受深度测试）
+        // 顺序：不透明球体（写深度）→ 黄道膜/光速盘（混合、被近处天体遮挡）→ 线（混合、同样受深度测试）
         if sphere_count > 0 {
             pass.set_pipeline(&self.sphere_pipeline);
             pass.set_bind_group(0, &self.uniform_bind, &[]);
@@ -1022,6 +1149,12 @@ impl GpuState {
             pass.set_bind_group(0, &self.uniform_bind, &[]);
             pass.set_vertex_buffer(0, self.membrane_buf.slice(..));
             pass.draw(0..scene.membrane_verts.len() as u32, 0..1);
+        }
+        if !scene.light_disk_verts.is_empty() {
+            pass.set_pipeline(&self.light_disk_pipeline);
+            pass.set_bind_group(0, &self.uniform_bind, &[]);
+            pass.set_vertex_buffer(0, self.light_disk_buf.slice(..));
+            pass.draw(0..scene.light_disk_verts.len() as u32, 0..1);
         }
         if line_count > 0 {
             pass.set_pipeline(&self.line_pipeline);
@@ -1071,12 +1204,12 @@ impl CallbackTrait for FrameCallback {
                 self.scene.light_dir.z as f32,
                 self.scene.ambient,
             ],
-            // 太阳在世界原点 → 相机相对位置 = -eye
+            // 太阳在世界原点 → 相机相对位置 = -eye；w = 光速盘半径（shader 据此裁圆）
             camera: [
                 -(self.scene.eye.x as f32),
                 -(self.scene.eye.y as f32),
                 -(self.scene.eye.z as f32),
-                0.0,
+                self.scene.light_r as f32,
             ],
         };
         queue.write_buffer(&state.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -1095,6 +1228,13 @@ impl CallbackTrait for FrameCallback {
                 &state.membrane_buf,
                 0,
                 bytemuck::cast_slice(&self.scene.membrane_verts),
+            );
+        }
+        if !self.scene.light_disk_verts.is_empty() {
+            queue.write_buffer(
+                &state.light_disk_buf,
+                0,
+                bytemuck::cast_slice(&self.scene.light_disk_verts),
             );
         }
 

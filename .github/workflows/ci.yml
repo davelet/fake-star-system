@@ -1,6 +1,5 @@
-# 构建 + 质量门槛 + 发布物
-# - push / PR：fmt + clippy + test + 三平台 release 构建（上传 artifact）
-# - tag v*：额外创建 GitHub Release，挂上三平台二进制
+# 构建 + 质量门槛 + 发布物（仅标签 v* 触发，避免分支 push 重复构建）
+# - tag v*：fmt + clippy + test + 三平台 release 构建（上传 artifact），并创建 GitHub Release 挂上二进制
 #
 # 注：本机 rust-toolchain.toml 固定 windows-gnu（PortableGit link.exe 蔽 MSVC），
 # CI 不受此限制，用 RUSTUP_TOOLCHAIN 覆盖为各平台官方稳定工具链。
@@ -9,10 +8,7 @@ name: CI
 
 on:
   push:
-    branches: [master]
     tags: ["v*"]
-  pull_request:
-    branches: [master]
   workflow_dispatch:
 
 env:

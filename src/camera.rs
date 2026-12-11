@@ -143,13 +143,21 @@ impl Camera {
     /// 悬停不亮"。
     pub fn project_raw(&self, world: Vec3, rect: &egui::Rect) -> Option<egui::Pos2> {
         let aspect = rect.width() as f64 / rect.height().max(1.0) as f64;
-        let clip = self.view_proj(aspect).transform_point(world);
-        // clip 已除 w：x/y ∈ [-1,1] 在画面内；z<0 在相机后方
-        if clip.z < -1.0 || clip.z > 1.5 {
+        let [x, y, z, w] = self.view_proj(aspect).transform_point4(world);
+        // w 是沿视线的深度（透视矩阵第四行是 -1）：w <= 0 表示点在相机后方。
+        // 必须先判 w 再除——除完 w 之后 x/y 被负号翻到镜像位置、z 挤到 1 附近，
+        // 一律"看着在画面里"，于是相机后的天体会在屏中央凭空画出标记和命中框。
+        if !w.is_finite() || w <= 0.0 {
             return None;
         }
-        let sx = rect.min.x as f64 + (clip.x * 0.5 + 0.5) * rect.width() as f64;
-        let sy = rect.min.y as f64 + (0.5 - clip.y * 0.5) * rect.height() as f64;
+        let (nx, ny, nz) = (x / w, y / w, z / w);
+        // 按 `Mat4::perspective` 的 [0,1] 深度约定，[0,1] 之外本该剔除；
+        // 这里放宽到 [-1, 1.5]，让贴着近/远平面的天体不至于闪没。
+        if !(-1.0..=1.5).contains(&nz) {
+            return None;
+        }
+        let sx = rect.min.x as f64 + (nx * 0.5 + 0.5) * rect.width() as f64;
+        let sy = rect.min.y as f64 + (0.5 - ny * 0.5) * rect.height() as f64;
         if !sx.is_finite() || !sy.is_finite() {
             return None;
         }
@@ -338,6 +346,24 @@ impl Camera {
         self.target = self.target + right * (-dx * wpp_x) + up * (dy * wpp_y);
     }
 
+    /// 自动跟踪光圈：注视点归位太阳，距离拉远到半径 `r_au` 的圆盘完整落在屏幕内。
+    ///
+    /// 圆盘躺在黄道面（XY 平面），屏幕水平方向恰好在盘面内，所以水平半轴 = r、
+    /// 垂直半轴 ≤ r；竖屏时水平更紧，用 `aspect` 折算。只拉远不拉近（光圈单调
+    /// 增长），并打断飞行/运镜，避免两套距离目标互相拉扯。
+    pub fn fit_light_disk(&mut self, r_au: f64, aspect: f64) {
+        if !r_au.is_finite() || r_au <= 0.0 || !aspect.is_finite() || aspect <= 0.0 {
+            return;
+        }
+        self.interrupt_fly();
+        self.target = Vec3::ZERO;
+        let fit_r = r_au / aspect.min(1.0);
+        let need = Self::dist_for_radius(fit_r);
+        if self.dist < need {
+            self.dist = need;
+        }
+    }
+
     /// 目标平面处 1 像素 = ? AU（读数用）
     pub fn au_per_px(&self, rect: &egui::Rect) -> f64 {
         let half_h = (FOV_Y * 0.5).tan() * self.dist;
@@ -449,6 +475,42 @@ mod tests {
         }
         assert!(!c.flying);
         assert!((c.dist - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fit_light_disk_pulls_back_and_recenters() {
+        let r = rect();
+        let aspect = r.width() as f64 / r.height() as f64;
+        let mut c = Camera::from_pose(Vec3::new(30.0, 0.0, 0.0), 2.3, 0.4, 0.01);
+        c.fly_to(Vec3::ZERO, 1.0, 0.2, 5.0); // 假设正在飞行：自适应必须接管
+        let r_au = 2.0;
+        c.fit_light_disk(r_au, aspect);
+
+        assert!(!c.flying && !c.tweening(), "跟踪不应和运镜互相拉扯");
+        assert!((c.target - Vec3::ZERO).length() < 1e-12, "视线应回到太阳");
+        assert!(
+            c.dist >= Camera::dist_for_radius(r_au) - 1e-9,
+            "应拉远到能装下光圈: dist={}",
+            c.dist
+        );
+        // 圆盘水平半轴 = r，必须落在屏幕半宽内
+        let half_w = (FOV_Y * 0.5).tan() * c.dist * aspect;
+        assert!(r_au <= half_w, "光圈应完整在屏内: r={r_au} half_w={half_w}");
+    }
+
+    #[test]
+    fn fit_light_disk_only_pulls_back() {
+        let mut c = Camera::from_pose(Vec3::ZERO, 2.3, 0.4, 100.0);
+        c.fit_light_disk(0.5, 1.5);
+        assert!((c.dist - 100.0).abs() < 1e-9, "光圈比视野小，不该拉近");
+
+        c.fit_light_disk(500.0, 1.5);
+        assert!(c.dist > 100.0, "光圈变大后必须继续拉远");
+
+        let before = c.dist;
+        c.fit_light_disk(-1.0, 1.5);
+        c.fit_light_disk(f64::NAN, 1.5);
+        assert!((c.dist - before).abs() < 1e-9, "非法半径应被忽略");
     }
 
     #[test]

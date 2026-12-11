@@ -192,6 +192,8 @@ pub struct Probe {
     pub x: f64,
     pub y: f64,
     pub z: f64,
+    /// 绕日探测器（如帕克）的轨道要素；星际飞离探测器为 None，位置由 ra/dec 定。
+    pub elem: Option<Elements>,
 }
 
 impl Probe {
@@ -335,12 +337,20 @@ struct MoonJson {
 #[derive(Deserialize)]
 struct ProbeJson {
     name: String,
-    dist_au: f64,
-    ra_h: f64,
-    dec_deg: f64,
+    /// 静态深空定位（距日 AU + 赤经 h + 赤纬 deg）：与 `a_au` 二选一，必须成套。
+    dist_au: Option<f64>,
+    ra_h: Option<f64>,
+    dec_deg: Option<f64>,
     rgb: Rgb,
     pri: i32,
     note: String,
+    /// 可选轨道六根数：给了就按开普勒椭圆绕日运行。
+    a_au: Option<f64>,
+    ecc: Option<f64>,
+    incl_deg: Option<f64>,
+    node_deg: Option<f64>,
+    argp_deg: Option<f64>,
+    m0_deg: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -507,16 +517,45 @@ fn load_tables() -> Tables {
         .probes
         .into_iter()
         .map(|p| {
-            let (x, y, z) = dir_to_ecl_pos(p.ra_h, p.dec_deg, p.dist_au);
+            // 两种定位方式二选一，缺一即报数据错误（带探测器名），避免静默落到日心原点：
+            //   1) 绕日探测器：给 a_au（轨道六根数），位置随当前时刻变化；
+            //   2) 星际探测器：给 dist_au + ra_h + dec_deg，静态方向定位。
+            let elem = p.a_au.filter(|a| *a > 0.0).map(|a| Elements {
+                a,
+                ecc: opt_f64(p.ecc, 0.0).clamp(0.0, 0.999),
+                incl_deg: opt_f64(p.incl_deg, 0.0),
+                node_deg: opt_f64(p.node_deg, 0.0),
+                argp_deg: opt_f64(p.argp_deg, 0.0),
+                m0_deg: opt_f64(p.m0_deg, 0.0),
+            });
+            let (dist, x, y, z) = match elem {
+                Some(e) => {
+                    let pos = e.position_at(days);
+                    (pos.length(), pos.x, pos.y, pos.z)
+                }
+                None => {
+                    // 无轨道时必须有完整的静态定位三件套，否则明确失败
+                    let (Some(dist_au), Some(ra_h), Some(dec_deg)) = (p.dist_au, p.ra_h, p.dec_deg)
+                    else {
+                        panic!(
+                            "探测器「{}」定位数据不完整：需给 a_au，或同时给 dist_au/ra_h/dec_deg",
+                            p.name
+                        );
+                    };
+                    let (x, y, z) = dir_to_ecl_pos(ra_h, dec_deg, dist_au);
+                    (dist_au, x, y, z)
+                }
+            };
             Probe {
                 name: leak(p.name),
-                dist: p.dist_au,
+                dist,
                 rgb: p.rgb,
                 pri: p.pri,
                 note: leak(p.note),
                 x,
                 y,
                 z,
+                elem,
             }
         })
         .collect();
@@ -870,7 +909,7 @@ mod tests {
         let w = World::new();
         assert_eq!(w.bodies.len(), 12);
         assert_eq!(w.moons.len(), 8);
-        assert_eq!(w.probes.len(), 3);
+        assert_eq!(w.probes.len(), 4);
         assert_eq!(w.stars.len(), 19);
         assert_eq!(zones().len(), 2);
         assert_eq!(shells().len(), 2);
@@ -903,6 +942,74 @@ mod tests {
         assert!((r - v1.dist).abs() < 1e-6, "r={r} dist={}", v1.dist);
         // 三维方向不应全在黄道面
         assert!(v1.z.abs() > 0.1, "z={}", v1.z);
+    }
+
+    #[test]
+    fn parker_orbit_is_extreme_ellipse() {
+        let w = World::new();
+        let p = w
+            .probes
+            .iter()
+            .find(|p| p.name.contains("帕克"))
+            .expect("帕克太阳探测器应在探测器表里");
+        let e = p.elem.expect("帕克应带轨道要素");
+        assert!((e.a - 0.388).abs() < 1e-6);
+        assert!((e.ecc - 0.8814).abs() < 1e-6);
+        // 近日点/远日点：0.046 / 0.73 AU
+        assert!((e.a * (1.0 - e.ecc) - 0.046).abs() < 1e-3);
+        assert!((e.a * (1.0 + e.ecc) - 0.73).abs() < 1e-3);
+        // 88 天一圈
+        assert!((e.period_days() - 88.28).abs() < 0.5);
+        // 当前位置必须落在轨道半径区间内，且 dist 与位置自洽（供标签/光速演示用）
+        let r = p.pos().length();
+        assert!((0.046 - 1e-3..=0.73 + 1e-3).contains(&r), "r={r}");
+        assert!((r - p.dist).abs() < 1e-6, "r={r} dist={}", p.dist);
+        // 星际探测器仍无轨道要素
+        let v1 = w
+            .probes
+            .iter()
+            .find(|p| p.name.contains("旅行者 1"))
+            .unwrap();
+        assert!(v1.elem.is_none());
+    }
+
+    /// 方位锁定：形状对了还不够，长轴朝向也得对（否则整条椭圆绕日心转过一个角）。
+    #[test]
+    fn parker_orbit_orientation_is_locked() {
+        let w = World::new();
+        let p = w.probes.iter().find(|p| p.name.contains("帕克")).unwrap();
+        let e = p.elem.unwrap();
+
+        // 2026-12-01 00:00 UT = 第 30 次近日点，此处日心距应≈0.046 AU。
+        // 用 Unix 秒构造历元（与 days_since_j2000 同一口径）。
+        let periunix = 1_796_083_200.0_f64; // 2026-12-01T00:00:00Z
+        let peri = days_since_j2000(periunix);
+        let r_peri = e.position_at(peri).length();
+        assert!(
+            (r_peri - 0.046).abs() < 2e-3,
+            "近日点应≈0.046 AU，实得 {r_peri}"
+        );
+
+        // 方位必须钉在**观测历元**上算，不能拿 `p.pos()`（= 加载那一刻）去比：
+        // 帕克在这个相位上每天走 1.7°，用实时位置比固定观测值，测试会在两天内自己变红，
+        // 之后随轨道周期红绿闪烁——它锁的不是方位，是"今天恰好路过"。
+        let obsunix = 1_796_947_200.0_f64; // 2026-12-11T00:00:00Z，观测时刻
+        let pos = e.position_at(days_since_j2000(obsunix));
+        let r = pos.length();
+
+        // 观测：RA 17h17m31s / Dec −23°23′50″ → 黄经 260.26°、黄纬 −0.316°。
+        // i≠0 时黄经和黄纬是两个独立约束（一起定住 Ω 与 ω 的拆分），所以两个都要钉。
+        let lon = pos.y.atan2(pos.x).to_degrees().rem_euclid(360.0);
+        let beta = (pos.z / r).asin().to_degrees();
+        assert!(
+            (lon - 260.26).abs().min(360.0 - (lon - 260.26).abs()) < 3.0,
+            "2026-12-11 黄经应≈260.26°，实得 {lon}"
+        );
+        assert!(
+            beta.abs() < 1.0 && (beta + 0.316).abs() < 0.5,
+            "黄纬应≈−0.32°，实得 {beta}"
+        );
+        assert!((r - 0.40).abs() < 0.05, "+10 天应≈0.40 AU，实得 {r}");
     }
 
     #[test]

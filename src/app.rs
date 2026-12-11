@@ -11,7 +11,7 @@ use eframe::egui::{self, Color32, Id, Pos2, Rect, Sense};
 use crate::camera::Camera;
 use crate::draw::{self, Scene};
 use crate::linalg::Vec3;
-use crate::world::{LY_AU, World, fmt_dist, fmt_light};
+use crate::world::{C_AU_PER_S, LY_AU, World, fmt_dist, fmt_light};
 
 const FG: Color32 = Color32::from_rgb(232, 237, 247);
 const SUB: Color32 = Color32::from_rgb(147, 160, 184);
@@ -70,6 +70,9 @@ pub const FOCUS_VIEW_FRAC: f64 = 0.16;
 
 /// 没有真实半径的目标（探测器这类点目标）跳到多近：0.05 AU。
 const FOCUS_POINT_DIST: f64 = 0.05;
+
+/// 轨道线悬停/点击的容差（像素）。调大更好点中，调小更不容易误触。
+pub const ORBIT_HOVER_TOL: f32 = 7.0;
 
 pub struct SolarApp {
     world: World,
@@ -207,6 +210,38 @@ impl SolarApp {
         self.camera
     }
 
+    /// 自动跟踪是否开启（测试断言用）。
+    #[cfg(test)]
+    pub fn light_follow(&self) -> bool {
+        self.scene.light_follow
+    }
+
+    /// 光行时间（测试断言用，验证暂停/继续）。
+    #[cfg(test)]
+    pub fn light_t(&self) -> f64 {
+        self.scene.light_t
+    }
+
+    /// 是否暂停（测试断言用）。
+    #[cfg(test)]
+    pub fn light_paused(&self) -> bool {
+        self.scene.light_paused
+    }
+
+    /// 直接布置光速演示状态（测试断言用，绕开面板点击）。
+    #[cfg(test)]
+    pub fn set_light_demo(&mut self, on: bool, follow: bool, t: f64) {
+        self.scene.light_on = on;
+        self.scene.light_follow = follow;
+        self.scene.light_t = t;
+    }
+
+    /// 单独设置暂停状态（测试断言用）。
+    #[cfg(test)]
+    pub fn set_light_paused(&mut self, paused: bool) {
+        self.scene.light_paused = paused;
+    }
+
     /// 上一帧的可点目标（测试断言用）。
     #[cfg(test)]
     pub fn hits(&self) -> &[draw::HitTarget] {
@@ -271,6 +306,21 @@ impl SolarApp {
             )
         });
 
+        // 用户一旦自己动了视角（拖拽/滚轮/方向键），自动跟踪立即退出：
+        // 再点一次「自动跟踪」按钮会重新把光圈限制回屏幕内。
+        let zoom_f = zoom_delta * (scroll_y * 0.0016).exp();
+        let manual_view = (press_on_canvas && (drag_delta.x != 0.0 || drag_delta.y != 0.0))
+            || (hover.is_some() && !self.pointer_over_panel(hover) && (zoom_f - 1.0).abs() > 1e-4)
+            || keys.0
+            || keys.1
+            || keys.2
+            || keys.3
+            || keys.4
+            || keys.5;
+        if manual_view {
+            self.scene.light_follow = false;
+        }
+
         // 方向键：沿视平面平移（每次 60px）
         let pan_step = 60.0f64;
         if keys.0 {
@@ -311,15 +361,21 @@ impl SolarApp {
         // 缩放：以光标为锚点
         if let Some(p) = hover
             && !self.pointer_over_panel(hover)
+            && (zoom_f - 1.0).abs() > 1e-4
         {
-            let f = zoom_delta * (scroll_y * 0.0016).exp();
-            if (f - 1.0).abs() > 1e-4 {
-                self.camera.zoom_at(f, p, &rect);
-            }
+            self.camera.zoom_at(zoom_f, p, &rect);
         }
 
-        if self.scene.light_on {
+        // 暂停只冻结光行时间，光膜照常显示（autotrack 也保持当前视野，不会回拉）
+        if self.scene.light_on && !self.scene.light_paused {
             self.scene.light_t += f64::from(dt) * self.light_speed;
+        }
+        // 自动跟踪：光圈增长时同步拉远视角，整圈始终留在屏幕内。
+        // 光速演示关着时 light_t = 0，fit_light_disk 会直接返回，不改变相机。
+        if self.scene.light_follow {
+            let aspect = rect.width() as f64 / rect.height().max(1.0) as f64;
+            self.camera
+                .fit_light_disk(self.scene.light_t * C_AU_PER_S, aspect);
         }
         // 掉帧（首帧建管线等）时不让运镜一步跨过大半段，单帧最多推进 0.1s
         let _ = self.camera.smooth(f64::from(dt).min(0.1));
@@ -332,22 +388,51 @@ impl SolarApp {
             hover
         };
 
+        // 悬停到哪条轨道线：一帧只算一次，绘制高亮和点击跳转共用同一份结果
+        // （右下角坐标系上方不算：那里交给 gizmo）
+        let giz_rect = draw::gizmo(&self.camera, rect).rect;
+        let orbit_hover = canvas_hover
+            .filter(|p| !giz_rect.contains(*p) && draw::hit_at(&self.hits, *p).is_none())
+            .and_then(|p| {
+                draw::orbit_at(
+                    &self.camera,
+                    &self.world,
+                    &self.scene,
+                    rect,
+                    p,
+                    ORBIT_HOVER_TOL,
+                )
+            });
+
         // 立体坐标系：在轴上点一下 = 把注视点搬到那个世界坐标（0.45s 滑过去）
         if let Some(p) = canvas_hover
             && ui.input(|i| i.pointer.primary_clicked())
         {
-            let _ = self.gizmo_jump(rect, p);
+            let giz = self.gizmo_jump(rect, p);
+            if giz {
+                self.scene.light_follow = false;
+            }
+            // 左键点轨道线 = 跳到那条轨道上的天体（与悬停高亮同一套命中）
+            if !giz
+                && draw::hit_at(&self.hits, p).is_none()
+                && let Some(orb) = &orbit_hover
+            {
+                let focus = orb.focus;
+                self.scene.light_follow = false;
+                self.focus_body(focus, rect, 0.0);
+            }
         }
 
         // 右键点星体（标签或标记）= 直接跳过去；右键拖拽仍然是平移，egui 自己区分
         if let Some(p) = canvas_hover {
-            if draw::hit_at(&self.hits, p).is_some() {
+            if draw::hit_at(&self.hits, p).is_some() || orbit_hover.is_some() {
                 // 可跳转的地方给个手型光标
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if ui.input(|i| i.pointer.secondary_clicked())
                 && let Some(world) = draw::hit_at(&self.hits, p).map(|h| h.world)
             {
+                self.scene.light_follow = false;
                 self.focus_body(world, rect, 0.0);
             }
         }
@@ -360,6 +445,7 @@ impl SolarApp {
             &self.world,
             rect,
             canvas_hover,
+            orbit_hover.as_ref(),
         );
         let _ = ui.interact(rect, ui.scope_id().with("canvas"), Sense::click_and_drag());
 
@@ -509,6 +595,7 @@ impl SolarApp {
                         {
                             scene.light_on = !scene.light_on;
                             scene.light_t = 0.0;
+                            scene.light_paused = false; // 关掉再开默认继续播放
                         }
                         for (v, name) in [
                             (1.0f64, "1×"),
@@ -526,6 +613,36 @@ impl SolarApp {
                             {
                                 *light_speed = v;
                             }
+                        }
+                        ui.add_space(6.0);
+                        // 一个按钮两种文案：运行中显示「暂停」，暂停中显示「继续」
+                        if ui
+                            .button(egui::RichText::new(if scene.light_paused {
+                                "继续"
+                            } else {
+                                "暂停"
+                            }).size(12.0))
+                            .on_hover_text(if scene.light_paused {
+                                "继续光行传播：光圈从暂停处接着扩大"
+                            } else {
+                                "冻结光行传播：光圈停在当前大小，光膜继续显示"
+                            })
+                            .clicked()
+                        {
+                            scene.light_paused = !scene.light_paused;
+                        }
+                        ui.add_space(6.0);
+                        let resp = ui.selectable_label(
+                            scene.light_follow,
+                            egui::RichText::new("自动跟踪").size(12.0),
+                        );
+                        if resp
+                            .on_hover_text(
+                                "光圈扩大时自动拉远视角、回到太阳中心，让整圈始终在屏幕内。\n鼠标拖动/滚轮缩放/点击跳转会退出跟踪；再点一次即可重新限制回光圈。",
+                            )
+                            .clicked()
+                        {
+                            scene.light_follow = !scene.light_follow;
                         }
                     });
                     ui.add_space(4.0);

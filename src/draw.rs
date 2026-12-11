@@ -34,6 +34,8 @@ const MEMBRANE_MIN_DIST_AU: f64 = 0.05;
 const ORBIT_ALPHA: f32 = 0.28;
 /// 卫星轨道比行星轨道更淡（尺度小、挤在母星附近，太亮会糊成一团）。
 const MOON_ORBIT_ALPHA: f32 = 0.16;
+/// 绕日探测器轨道（如帕克）：既非行星也非卫星，用独立透明度。
+const PROBE_ORBIT_ALPHA: f32 = 0.22;
 
 /// 轨道线的绘制 LOD（屏幕半径，px）：太小缩成点、太大挤满屏都不画。
 /// **拾取必须与绘制同源**，否则就会出现"画得出来、悬停不亮"。
@@ -155,6 +157,39 @@ pub fn hit_at(hits: &[HitTarget], p: Pos2) -> Option<&HitTarget> {
 
 /* ============================ 标签避让 ============================ */
 
+/// 深度淡出的下限：再远也留一点影子，不至于"远了就彻底消失"。
+pub(crate) const LABEL_MIN_ALPHA: f32 = 0.15;
+/// 淡出区间（× 视距）：注视平面的 3 倍以内满亮，60 倍以外落到下限。
+const LABEL_FADE_NEAR: f64 = 3.0;
+const LABEL_FADE_FAR: f64 = 60.0;
+
+/// 标签按"离相机多远"淡出：越近越清楚，越远越透明。
+///
+/// 这个视图跨 12 个数量级，`dist_cam` 的绝对值没有可比性，所以用**相对视距**
+/// （`dist_cam / camera.dist`，1 = 注视平面）归一，再在对数域插值：
+/// 3 倍视距内满亮，60 倍以外只剩 [`LABEL_MIN_ALPHA`]。
+/// 线性插值在这儿等于没有——不是全亮就是全灭。
+pub(crate) fn label_fade(camera: &Camera, world: Vec3) -> f32 {
+    let d = world.distance(camera.eye());
+    if !(d.is_finite() && d > 0.0) {
+        return 1.0;
+    }
+    // 比注视平面还近的（贴着看的天体）不额外加亮，封顶 1.0
+    let ratio = (d / camera.dist.max(1e-12)).max(1.0);
+    if ratio <= LABEL_FADE_NEAR {
+        return 1.0;
+    }
+    let t = ((ratio / LABEL_FADE_NEAR).ln() / (LABEL_FADE_FAR / LABEL_FADE_NEAR).ln())
+        .clamp(0.0, 1.0) as f32;
+    1.0 - (1.0 - LABEL_MIN_ALPHA) * t
+}
+
+/// 只压 alpha，不动色相（标签文字用它做深度淡出）。
+fn faded(c: Color32, k: f32) -> Color32 {
+    let a = (f32::from(c.a()) * k.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
 struct LabelPlacer {
     placed: Vec<Rect>,
 }
@@ -227,6 +262,299 @@ impl LabelPlacer {
     }
 }
 
+/* ============================ 探测器近距示意图 ============================ */
+
+/// 屏幕上多大才从三角标记换成外观草图（px，取图幅长边）。
+pub(crate) const SKETCH_MIN_PX: f32 = 16.0;
+/// 跳跃落点（0.05 AU）处草图大概多大；最近不超过 [`SKETCH_MAX_PX`]。
+pub(crate) const SKETCH_MAX_PX: f32 = 300.0;
+const SKETCH_REF_AU: f64 = 0.05;
+const SKETCH_REF_PX: f32 = 110.0;
+
+/// 草图边长（px）随相机距离变化的映射：`0.05 AU → 110 px`，远看线性缩小，近看封顶。
+///
+/// 探测器没有真实半径（几米在 AU 尺度下是 1e-11 px），所以这里完全按"离得多近"决定画多大，
+/// 和 3D 小球那套 `min_visual_radius_au` 是两条独立的路：小球负责远看的一个点，
+/// 草图负责贴脸时"这是哪台机器"。
+pub(crate) fn probe_sketch_px(dist_cam: f64) -> f32 {
+    if !(dist_cam.is_finite() && dist_cam > 0.0) {
+        return 0.0;
+    }
+    let k = (SKETCH_REF_AU / dist_cam) as f32;
+    (SKETCH_REF_PX * k).clamp(0.0, SKETCH_MAX_PX)
+}
+
+/// 草图的局部坐标系：`u` 向右、`v` 向上，单位 ≈ 图幅半宽；`deg` 给整机一个固定倾角。
+///
+/// 姿态是**一律固定的屏幕朝向**，不跟 3D 视线转——这是"图鉴线稿"，不是渲染体。
+struct Sketch {
+    c: Pos2,
+    s: f32,
+    cos: f32,
+    sin: f32,
+}
+
+impl Sketch {
+    fn new(c: Pos2, px: f32, deg: f32) -> Self {
+        let r = deg.to_radians();
+        Self {
+            c,
+            s: px * 0.5,
+            cos: r.cos(),
+            sin: r.sin(),
+        }
+    }
+
+    fn p(&self, u: f32, v: f32) -> Pos2 {
+        let v = -v; // 屏幕 y 向下，翻一下才"朝上"
+        self.c
+            + vec2(
+                (u * self.cos - v * self.sin) * self.s,
+                (u * self.sin + v * self.cos) * self.s,
+            )
+    }
+
+    fn poly(&self, pts: &[(f32, f32)]) -> Vec<Pos2> {
+        pts.iter().map(|(u, v)| self.p(*u, *v)).collect()
+    }
+
+    fn ellipse(&self, cu: f32, cv: f32, ru: f32, rv: f32, n: usize) -> Vec<Pos2> {
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / n as f32 * TAU as f32;
+                self.p(cu + ru * t.cos(), cv + rv * t.sin())
+            })
+            .collect()
+    }
+
+    fn rect(&self, u0: f32, v0: f32, u1: f32, v1: f32) -> Vec<Pos2> {
+        self.poly(&[(u0, v0), (u1, v0), (u1, v1), (u0, v1)])
+    }
+}
+
+/// 贴脸时把探测器画成对应机型的外观草图；认不出的机型退回菱形。
+fn draw_probe_sketch(painter: &Painter, p: Pos2, px: f32, name: &str, color: [u8; 3]) {
+    let line = rgb(color, 205);
+    let fill = rgb(color, 26);
+    let w = (px / 90.0).clamp(1.0, 2.4);
+    let stroke = Stroke::new(w, line);
+
+    if name.contains("旅行者") {
+        voyager_sketch(painter, &Sketch::new(p, px, -12.0), color, stroke, fill, w);
+    } else if name.contains("新视野") {
+        new_horizons_sketch(painter, &Sketch::new(p, px, 8.0), color, stroke, fill, w);
+    } else if name.contains("帕克") {
+        parker_sketch(painter, &Sketch::new(p, px, 0.0), color, stroke, fill, w);
+    } else {
+        let ic = Sketch::new(p, px, 0.0);
+        painter.add(Shape::convex_polygon(
+            ic.poly(&[(0.0, 0.8), (0.8, 0.0), (0.0, -0.8), (-0.8, 0.0)]),
+            fill,
+            stroke,
+        ));
+        painter.circle_stroke(p, px * 0.06, stroke);
+    }
+}
+
+/// 旅行者 1/2 号：3.7 m 高增益天线 + 十边形舱体 + 同位素电源吊臂 + 科学扫描平台。
+fn voyager_sketch(
+    painter: &Painter,
+    ic: &Sketch,
+    color: [u8; 3],
+    stroke: Stroke,
+    fill: Color32,
+    w: f32,
+) {
+    // 天线：抛物面近似成斜置椭圆的盘口（内圈是馈源）
+    painter.add(Shape::convex_polygon(
+        ic.ellipse(-0.30, 0.26, 0.46, 0.30, 40),
+        fill,
+        stroke,
+    ));
+    painter.add(Shape::closed_line(
+        ic.ellipse(-0.30, 0.26, 0.44, 0.285, 40),
+        stroke,
+    ));
+    painter.add(Shape::closed_line(
+        ic.ellipse(-0.30, 0.26, 0.12, 0.08, 20),
+        Stroke::new(w * 0.8, rgb(color, 170)),
+    ));
+    // 馈源支杆
+    painter.add(Shape::line(
+        vec![ic.p(-0.30, 0.26), ic.p(0.10, 0.06)],
+        Stroke::new(w * 0.7, rgb(color, 150)),
+    ));
+
+    // 十边形舱体
+    let body: Vec<(f32, f32)> = (0..10)
+        .map(|i| {
+            let t = std::f32::consts::TAU * i as f32 / 10.0 + 0.15;
+            (0.40 + 0.28 * t.cos(), -0.08 + 0.28 * t.sin())
+        })
+        .collect();
+    painter.add(Shape::convex_polygon(ic.poly(&body), fill, stroke));
+    // 舱体上的金唱片
+    painter.circle_stroke(
+        ic.p(0.32, -0.04),
+        ic.s * 0.06,
+        Stroke::new(w * 0.8, rgb(color, 190)),
+    );
+
+    // 同位素电源吊臂：一根长杆 + 三节电源
+    let boom = vec![ic.p(0.55, -0.26), ic.p(1.05, -0.62)];
+    painter.add(Shape::line(boom, Stroke::new(w * 0.8, rgb(color, 165))));
+    for (i, k) in [0.55f32, 0.75, 0.95].iter().enumerate() {
+        let u = 0.55 + 0.50 * k;
+        let v = -0.26 - 0.36 * k;
+        painter.add(Shape::convex_polygon(
+            ic.ellipse(u, v, 0.055, 0.055, 12),
+            rgb(color, if i == 0 { 120 } else { 90 }),
+            Stroke::new(w * 0.6, rgb(color, 150)),
+        ));
+    }
+
+    // 科学扫描平台：舱体下方伸出的短臂 + 方头
+    painter.add(Shape::line(
+        vec![ic.p(0.30, -0.32), ic.p(0.18, -0.80)],
+        Stroke::new(w * 0.8, rgb(color, 165)),
+    ));
+    painter.add(Shape::convex_polygon(
+        ic.rect(0.04, -0.94, 0.28, -0.76),
+        rgb(color, 70),
+        Stroke::new(w * 0.6, rgb(color, 170)),
+    ));
+
+    // 磁强计长杆：从舱体往左下伸、末端一个小探头（别横穿天线盘）
+    painter.add(Shape::line(
+        vec![ic.p(0.20, -0.26), ic.p(-0.60, -0.90)],
+        Stroke::new(w * 0.6, rgb(color, 130)),
+    ));
+    painter.add(Shape::convex_polygon(
+        ic.rect(-0.70, -0.98, -0.56, -0.86),
+        rgb(color, 70),
+        Stroke::new(w * 0.6, rgb(color, 150)),
+    ));
+}
+
+/// 新视野号：大天线 + 三明治式舱体 + 侧面 RTG + 伸出的仪器臂。
+fn new_horizons_sketch(
+    painter: &Painter,
+    ic: &Sketch,
+    color: [u8; 3],
+    stroke: Stroke,
+    fill: Color32,
+    w: f32,
+) {
+    // 2.1 m 天线盘
+    painter.add(Shape::convex_polygon(
+        ic.ellipse(-0.22, 0.34, 0.42, 0.26, 36),
+        fill,
+        stroke,
+    ));
+    painter.add(Shape::closed_line(
+        ic.ellipse(-0.22, 0.34, 0.40, 0.245, 36),
+        stroke,
+    ));
+    painter.add(Shape::line(
+        vec![ic.p(-0.22, 0.34), ic.p(0.05, 0.02)],
+        Stroke::new(w * 0.7, rgb(color, 150)),
+    ));
+
+    // 舱体
+    painter.add(Shape::convex_polygon(
+        ic.rect(0.02, -0.34, 0.62, 0.04),
+        fill,
+        stroke,
+    ));
+    // 侧面 RTG（小圆柱）
+    painter.add(Shape::convex_polygon(
+        ic.rect(0.66, -0.30, 0.92, -0.12),
+        rgb(color, 95),
+        Stroke::new(w * 0.7, rgb(color, 165)),
+    ));
+    // 星敏感器
+    painter.circle_stroke(
+        ic.p(0.20, 0.14),
+        ic.s * 0.05,
+        Stroke::new(w * 0.7, rgb(color, 180)),
+    );
+    // 仪器臂
+    painter.add(Shape::line(
+        vec![ic.p(0.10, -0.34), ic.p(-0.20, -0.86)],
+        Stroke::new(w * 0.8, rgb(color, 165)),
+    ));
+    painter.add(Shape::convex_polygon(
+        ic.rect(-0.32, -1.00, -0.10, -0.82),
+        rgb(color, 60),
+        Stroke::new(w * 0.6, rgb(color, 165)),
+    ));
+    painter.add(Shape::line(
+        vec![ic.p(0.50, -0.10), ic.p(1.02, -0.26)],
+        Stroke::new(w * 0.6, rgb(color, 130)),
+    ));
+}
+
+/// 帕克太阳探测器：标志性的碳复合材料隔热罩（侧看是一条扁盘）+ 身后的舱体与两块小翼。
+fn parker_sketch(
+    painter: &Painter,
+    ic: &Sketch,
+    color: [u8; 3],
+    stroke: Stroke,
+    fill: Color32,
+    w: f32,
+) {
+    // 隔热罩：正视是圆盘，这里取侧前方视角，压成一条六边扁盘
+    painter.add(Shape::convex_polygon(
+        ic.poly(&[
+            (-0.98, 0.24),
+            (-0.62, 0.40),
+            (0.62, 0.40),
+            (0.98, 0.24),
+            (0.62, 0.08),
+            (-0.62, 0.08),
+        ]),
+        rgb(color, 60),
+        stroke,
+    ));
+    // 罩沿的高光
+    painter.add(Shape::line(
+        vec![ic.p(-0.96, 0.245), ic.p(0.96, 0.245)],
+        Stroke::new(w * 0.7, rgb(color, 190)),
+    ));
+
+    // 舱体（躲在罩后面）
+    painter.add(Shape::convex_polygon(
+        ic.rect(-0.30, -0.34, 0.30, 0.06),
+        fill,
+        Stroke::new(w * 0.8, rgb(color, 175)),
+    ));
+    // 散热器格栅
+    for k in 0..3 {
+        let v = -0.06 - 0.09 * k as f32;
+        painter.add(Shape::line(
+            vec![ic.p(-0.24, v), ic.p(0.24, v)],
+            Stroke::new(w * 0.6, rgb(color, 120)),
+        ));
+    }
+    // 两块太阳能翼：从舱体底角伸出，不留缝
+    for sgn in [-1.0f32, 1.0] {
+        painter.add(Shape::line(
+            vec![ic.p(sgn * 0.28, -0.34), ic.p(sgn * 0.42, -0.36)],
+            Stroke::new(w * 0.7, rgb(color, 165)),
+        ));
+        painter.add(Shape::convex_polygon(
+            ic.poly(&[
+                (sgn * 0.40, -0.30),
+                (sgn * 0.94, -0.24),
+                (sgn * 0.94, -0.38),
+                (sgn * 0.40, -0.46),
+            ]),
+            rgb(color, 45),
+            Stroke::new(w * 0.7, rgb(color, 160)),
+        ));
+    }
+}
+
 /* ============================ 显示开关 ============================ */
 
 pub struct Scene {
@@ -242,6 +570,10 @@ pub struct Scene {
     pub true_size: bool,
     pub light_on: bool,
     pub light_t: f64,
+    /// 自动跟踪（相机行为）：光圈扩大时自动拉远视角，让整圈始终在屏幕内
+    pub light_follow: bool,
+    /// 暂停光行推进（光膜保持显示，只是不再扩大）
+    pub light_paused: bool,
 }
 
 impl Default for Scene {
@@ -255,6 +587,8 @@ impl Default for Scene {
             true_size: true,
             light_on: false,
             light_t: 0.0,
+            light_follow: false,
+            light_paused: false,
         }
     }
 }
@@ -389,6 +723,20 @@ pub fn build_scene(
             let pts = orbit_points(b, camera, rect);
             sd.push_polyline(&pts, b.rgb, ORBIT_ALPHA);
         }
+        // 绕日探测器（帕克）的椭圆轨道；星际飞离的探测器没有 elem，跳过。
+        // 时刻每帧取一次给所有绕日探测器共用——采样起点只是相位，不必各算一次。
+        let days = crate::world::now_days();
+        for pr in &world.probes {
+            let Some(e) = pr.elem else {
+                continue;
+            };
+            let r_px = orbit_px_radius(e.a, camera, rect);
+            if !(ORBIT_DRAW_MIN_PX..=ORBIT_DRAW_MAX_PX).contains(&r_px) {
+                continue;
+            }
+            let pts = probe_orbit_points(pr, camera, rect, days);
+            sd.push_polyline(&pts, pr.rgb, PROBE_ORBIT_ALPHA);
+        }
     }
 
     // ---- 卫星 ----
@@ -444,14 +792,13 @@ pub fn build_scene(
         sd.push_membrane(MEMBRANE_HALF_AU);
     }
 
-    // ---- 光速演示：黄道面扩散圆 ----
+    // ---- 光速演示：黄道面扩散的金黄色半透明圆盘 ----
+    // 与黄道膜分属两条管线：不受 show_membrane 开关与近景剔除影响，演示在任何视图下都能看到。
+    // r_px 上限剔除保留：盘大到覆盖整屏时再画只是徒增一个巨型四边形。
     if scene.light_on {
         let r = scene.light_t * C_AU_PER_S;
-        if r.is_finite() && r > 0.0 {
-            let r_px = orbit_px_radius(r, camera, rect);
-            if r_px < 80_000.0 {
-                push_circle_z0(&mut sd, r, 128, [255, 220, 140], 0.75);
-            }
+        if r.is_finite() && r > 0.0 && orbit_px_radius(r, camera, rect) < 80_000.0 {
+            sd.push_light_disk(r);
         }
     }
 
@@ -495,6 +842,35 @@ fn orbit_points_step(
             })
             .collect(),
     }
+}
+
+/// 绕日探测器轨道折线（世界坐标，日心黄道系）。
+///
+/// 与行星轨道同源：用探测器自己的六根数采样，探测器才会正好压在线上。
+/// `days` 只决定采样的起始相位（第一段落在探测器当前位置），椭圆本身与时刻无关。
+fn probe_orbit_points(
+    pr: &crate::world::Probe,
+    camera: &Camera,
+    rect: Rect,
+    days: f64,
+) -> Vec<Vec3> {
+    probe_orbit_points_step(pr, camera, rect, days, 3.0, 720)
+}
+
+fn probe_orbit_points_step(
+    pr: &crate::world::Probe,
+    camera: &Camera,
+    rect: Rect,
+    days: f64,
+    step_px: f64,
+    max_segs: usize,
+) -> Vec<Vec3> {
+    let Some(e) = pr.elem else {
+        return Vec::new();
+    };
+    let r_px = orbit_px_radius(e.a, camera, rect);
+    let segs = ((TAU * r_px / step_px) as usize).clamp(128, max_segs.max(128));
+    e.sample_orbit(segs, days)
 }
 
 /// 卫星轨道折线：母心要素采样后平移到母星当前位置。
@@ -562,11 +938,14 @@ fn segment_distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     (p - (a + ab * t)).length()
 }
 
-/// 悬停命中的轨道：名字、配色、世界坐标采样点（高亮时直接重画，不再算一遍）。
+/// 悬停命中的轨道：名字、配色、世界坐标采样点（高亮时直接重画，不再算一遍）、
+/// 以及「点它该跳到哪」——天体当前所在的世界坐标。
 pub(crate) struct OrbitHit {
     pub name: String,
     pub rgb: [u8; 3],
     pub pts: Vec<Vec3>,
+    /// 跳转落点：行星/矮行星取自身位置，卫星取母星 + 卫星位置
+    pub focus: Vec3,
 }
 
 /// 轨道环的包围球是否可能落进视野（用来跳过完全看不见的大环，省掉采样）。
@@ -614,13 +993,16 @@ pub(crate) fn orbit_at(
 
     // 先做几何可行性判断，再采样：环的包围球整块在视野外就不必算。
     let visible = |center: Vec3, radius: f64, r_px: f64| -> bool {
-        if r_px < ORBIT_DRAW_MIN_PX {
-            return false; // 太小的圆本来就不画
+        // 与绘制端同一套 LOD（`draw.rs` 轨道线那段用的是同一个区间）：
+        // 太小的圆不画；贴脸特写时半径十几万像素的巨圆同样不画——
+        // 不画出来的线就不能被悬停、更不能被点中。
+        if !(ORBIT_DRAW_MIN_PX..=ORBIT_DRAW_MAX_PX).contains(&r_px) {
+            return false;
         }
         ring_may_be_visible(camera, rect, center, radius)
     };
 
-    let mut consider = |name: &str, rgb_c: [u8; 3], pts: Vec<Vec3>| {
+    let mut consider = |name: &str, rgb_c: [u8; 3], focus: Vec3, pts: Vec<Vec3>| {
         let d = polyline_screen_distance(camera, rect, &pts, pos);
         if d <= tol_px && best.as_ref().is_none_or(|(bd, _)| d < *bd) {
             best = Some((
@@ -629,6 +1011,7 @@ pub(crate) fn orbit_at(
                     name: name.to_string(),
                     rgb: rgb_c,
                     pts,
+                    focus,
                 },
             ));
         }
@@ -646,6 +1029,7 @@ pub(crate) fn orbit_at(
         consider(
             b.name,
             b.rgb,
+            b.pos(),
             orbit_points_step(b, camera, rect, ORBIT_PICK_STEP_PX, ORBIT_PICK_MAX_SEGS),
         );
     }
@@ -660,6 +1044,7 @@ pub(crate) fn orbit_at(
             consider(
                 m.name,
                 m.rgb,
+                m.pos(),
                 moon_orbit_points_step(
                     m,
                     parent,
@@ -671,12 +1056,41 @@ pub(crate) fn orbit_at(
             );
         }
     }
+    for pr in &world.probes {
+        let Some(e) = pr.elem else {
+            continue;
+        };
+        let r_px = orbit_px_radius(e.a, camera, rect);
+        let radius = e.a * (1.0 + e.ecc);
+        if !visible(Vec3::ZERO, radius, r_px) {
+            continue;
+        }
+        consider(
+            pr.name,
+            pr.rgb,
+            pr.pos(),
+            // 拾取不在乎起始相位（整条椭圆是同一个点集），给 0 就不必为每次悬停读一次时钟。
+            probe_orbit_points_step(
+                pr,
+                camera,
+                rect,
+                0.0,
+                ORBIT_PICK_STEP_PX,
+                ORBIT_PICK_MAX_SEGS,
+            ),
+        );
+    }
     best.map(|(_, h)| h)
 }
 
 /// 高亮被悬停的那条轨道（比 1px 底图更亮更粗，给出"我抓到了谁"的确认感）。
+///
+/// 投影与拾取同源（`project_raw`），画出来的就是能命中的那一段；屏幕外的端点
+/// 用 [`clip_segment`] 收进裁剪框，免得几万像素的坐标原样丢给 tessellator。
 fn highlight_orbit(painter: &Painter, camera: &Camera, rect: Rect, hit: &OrbitHit) {
     let stroke = Stroke::new(1.6, rgb(hit.rgb, 215));
+    // 比画布大一圈即可：再远的点对裁剪没有信息量
+    let clip = rect.expand2(vec2(rect.width(), rect.height()));
     let mut run: Vec<Pos2> = Vec::new();
     let flush = |run: &mut Vec<Pos2>| {
         if run.len() >= 2 {
@@ -685,24 +1099,81 @@ fn highlight_orbit(painter: &Painter, camera: &Camera, rect: Rect, hit: &OrbitHi
             run.clear();
         }
     };
+    let mut prev: Option<Pos2> = None;
     for w in &hit.pts {
-        match camera.project(*w, &rect) {
-            Some(p) => run.push(p),
-            None => flush(&mut run),
+        let cur = camera.project_raw(*w, &rect);
+        if let (Some(a), Some(b)) = (prev, cur) {
+            match clip_segment(a, b, clip) {
+                // 起点没被截断：接着上一段画
+                Some((s, e)) if (s - a).length() <= 0.5 => {
+                    if run.is_empty() {
+                        run.push(s);
+                    }
+                    run.push(e);
+                }
+                // 起点被截掉：说明从框外绕回来了，断开重开
+                Some((s, e)) => {
+                    flush(&mut run);
+                    run.push(s);
+                    run.push(e);
+                }
+                // 整段在框外
+                None => flush(&mut run),
+            }
         }
+        prev = cur;
     }
     flush(&mut run);
 }
 
-/// 悬停提示：光标旁的小牌子，写「火星轨道」。
+/// 线段 → 矩形裁剪（Liang–Barsky），保留框内那一段。
+fn clip_segment(a: Pos2, b: Pos2, clip: Rect) -> Option<(Pos2, Pos2)> {
+    let d = b - a;
+    let (mut t0, mut t1) = (0.0_f32, 1.0_f32);
+    for (p, q) in [
+        (-d.x, a.x - clip.min.x),
+        (d.x, clip.max.x - a.x),
+        (-d.y, a.y - clip.min.y),
+        (d.y, clip.max.y - a.y),
+    ] {
+        if p.abs() <= f32::EPSILON {
+            if q < 0.0 {
+                return None; // 平行且在框外
+            }
+            continue;
+        }
+        let r = q / p;
+        if p < 0.0 {
+            if r > t1 {
+                return None;
+            }
+            t0 = t0.max(r);
+        } else {
+            if r < t0 {
+                return None;
+            }
+            t1 = t1.min(r);
+        }
+    }
+    if t0 > t1 {
+        return None;
+    }
+    Some((a + d * t0, a + d * t1))
+}
+
+/// 悬停提示：光标旁的小牌子，写「火星轨道」+ 一截淡色的「点击跳转」。
 fn orbit_tooltip(painter: &Painter, rect: Rect, pos: Pos2, name: &str, rgb_c: [u8; 3]) {
-    let text = format!("{name}轨道");
     let galley = painter.layout_no_wrap(
-        text,
+        format!("{name}轨道"),
         FontId::proportional(12.0),
         Color32::from_rgb(232, 237, 247),
     );
-    let size = galley.size();
+    let hint = painter.layout_no_wrap("点击跳转".to_owned(), FontId::proportional(10.0), SUB);
+    let gap = 7.0;
+    let size = vec2(
+        galley.size().x + gap + hint.size().x,
+        galley.size().y.max(hint.size().y),
+    );
     let mut origin = pos2(pos.x + 14.0, pos.y - size.y - 10.0);
     if origin.x + size.x + 18.0 > rect.max.x {
         origin.x = pos.x - size.x - 16.0;
@@ -721,36 +1192,11 @@ fn orbit_tooltip(painter: &Painter, rect: Rect, pos: Pos2, name: &str, rgb_c: [u
     );
     painter.circle_filled(pos2(bg.min.x + 9.0, bg.center().y), 3.0, rgb(rgb_c, 255));
     painter.galley(pos2(bg.min.x + 16.0, origin.y), galley, FG);
-}
-
-enum CirclePlane {
-    Xy,
-}
-fn push_circle_z0(sd: &mut SceneData, r: f64, segs: usize, rgb: [u8; 3], alpha: f32) {
-    push_circle_plane(sd, r, segs, rgb, alpha, CirclePlane::Xy);
-}
-
-fn push_circle_plane(
-    sd: &mut SceneData,
-    r: f64,
-    segs: usize,
-    rgb: [u8; 3],
-    alpha: f32,
-    plane: CirclePlane,
-) {
-    if !r.is_finite() || r <= 0.0 {
-        return;
-    }
-    let mut pts = Vec::with_capacity(segs + 1);
-    for i in 0..=segs {
-        let a = i as f64 / segs as f64 * TAU;
-        let (x, y) = (r * a.cos(), r * a.sin());
-        let p = match plane {
-            CirclePlane::Xy => Vec3::new(x, y, 0.0),
-        };
-        pts.push(p);
-    }
-    sd.push_polyline(&pts, rgb, alpha);
+    painter.galley(
+        pos2(bg.min.x + 16.0 + size.x - hint.size().x, origin.y + 2.0),
+        hint,
+        SUB,
+    );
 }
 
 /* ============================ 立体坐标系（gizmo） ============================ */
@@ -986,11 +1432,12 @@ pub fn draw_scene(
     world: &World,
     rect: Rect,
     hover: Option<Pos2>,
+    orbit: Option<&OrbitHit>,
 ) -> Vec<HitTarget> {
     let ppp = painter.ctx().pixels_per_point();
     let sd = build_scene(camera, scene, world, rect, ppp);
     render3d::paint_scene(painter, rect, sd);
-    draw_overlays(painter, camera, scene, world, rect, hover)
+    draw_overlays(painter, camera, scene, world, rect, hover, orbit)
 }
 
 /// 叠加层；返回值是本帧所有可点目标（应用层存一帧，供右键跳转命中）。
@@ -1001,6 +1448,7 @@ fn draw_overlays(
     world: &World,
     rect: Rect,
     hover: Option<Pos2>,
+    orbit: Option<&OrbitHit>,
 ) -> Vec<HitTarget> {
     let mut placer = LabelPlacer::new();
     let mut hits: Vec<HitTarget> = Vec::new();
@@ -1079,10 +1527,14 @@ fn draw_overlays(
             ));
         }
         let sub2: &str = &sub;
+        let fade = label_fade(camera, pos);
         if let Some(lr) = placer.place(
             painter,
             p,
-            &[(b.name, 12.0, FG), (sub2, 11.0, SUB)],
+            &[
+                (b.name, 12.0, faded(FG, fade)),
+                (sub2, 11.0, faded(SUB, fade)),
+            ],
             r_px.max(6.0) as f32 + 7.0,
             b.pri,
             rect,
@@ -1144,10 +1596,14 @@ fn draw_overlays(
                 crate::world::group_thousands((m.rkm * 2.0).round() as u64)
             );
             let sub2: &str = &sub;
+            let fade = label_fade(camera, pos);
             if let Some(lr) = placer.place(
                 painter,
                 p,
-                &[(m.name, 12.0, FG), (sub2, 11.0, SUB)],
+                &[
+                    (m.name, 12.0, faded(FG, fade)),
+                    (sub2, 11.0, faded(SUB, fade)),
+                ],
                 r_px.max(4.0) as f32 + 6.0,
                 30,
                 rect,
@@ -1171,15 +1627,28 @@ fn draw_overlays(
         {
             continue;
         }
-        // 三角标记（朝上）
-        let color = rgb(pr.rgb, 255);
-        let tri = vec![
-            pos2(p.x, p.y - 5.0),
-            pos2(p.x + 4.5, p.y + 4.0),
-            pos2(p.x - 4.5, p.y + 4.0),
-        ];
-        painter.add(Shape::convex_polygon(tri, color, Stroke::NONE));
-        hits.push(HitTarget::at(p, 6.0, pos, pr.name, pr.rgb, pr.pri));
+        // 贴脸时画机型草图，远看仍是一个三角标记
+        let sketch = probe_sketch_px(pos.distance(camera.eye()));
+        let marker_r = if sketch >= SKETCH_MIN_PX {
+            draw_probe_sketch(painter, p, sketch, pr.name, pr.rgb);
+            sketch * 0.55
+        } else {
+            let tri = vec![
+                pos2(p.x, p.y - 5.0),
+                pos2(p.x + 4.5, p.y + 4.0),
+                pos2(p.x - 4.5, p.y + 4.0),
+            ];
+            painter.add(Shape::convex_polygon(tri, rgb(pr.rgb, 255), Stroke::NONE));
+            5.0
+        };
+        hits.push(HitTarget::at(
+            p,
+            marker_r.max(6.0),
+            pos,
+            pr.name,
+            pr.rgb,
+            pr.pri,
+        ));
         if !scene.show_labels {
             continue;
         }
@@ -1189,11 +1658,15 @@ fn draw_overlays(
             sub.push_str(pr.note);
         }
         let sub2: &str = &sub;
+        let fade = label_fade(camera, pos);
         if let Some(lr) = placer.place(
             painter,
             p,
-            &[(pr.name, 12.0, FG), (sub2, 11.0, SUB)],
-            9.0,
+            &[
+                (pr.name, 12.0, faded(FG, fade)),
+                (sub2, 11.0, faded(SUB, fade)),
+            ],
+            marker_r + 6.0,
             pr.pri,
             rect,
         ) {
@@ -1219,10 +1692,14 @@ fn draw_overlays(
         }
         let sub = format!("{} 光年（黄纬 {:+.0}°）", s.d_ly, s.lat_deg);
         let sub2: &str = &sub;
+        let fade = label_fade(camera, pos);
         if let Some(lr) = placer.place(
             painter,
             p,
-            &[(s.name, 12.0, FG), (sub2, 11.0, SUB)],
+            &[
+                (s.name, 12.0, faded(FG, fade)),
+                (sub2, 11.0, faded(SUB, fade)),
+            ],
             sz + 8.0,
             s.pri,
             rect,
@@ -1262,9 +1739,9 @@ fn draw_overlays(
             // 悬停星体：描一圈 + 提示右键跳转（比轨道线更具体，优先）
             painter.circle_stroke(h.marker, 7.5, Stroke::new(1.3, rgb(h.rgb, 225)));
             hint_pill(painter, rect, p, &format!("右键跳转 · {}", h.name));
-        } else if let Some(orb) = orbit_at(camera, world, scene, rect, p, 7.0) {
+        } else if let Some(orb) = orbit {
             // 悬停轨道线：高亮这条线 + 报出名字（行星、矮行星、卫星同一套）
-            highlight_orbit(painter, camera, rect, &orb);
+            highlight_orbit(painter, camera, rect, orb);
             orbit_tooltip(painter, rect, p, &orb.name, orb.rgb);
         }
     }

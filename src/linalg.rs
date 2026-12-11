@@ -149,7 +149,7 @@ impl Mat4 {
         let a = &self.m;
         let b = &o.m;
         let mut m = [0.0; 16];
-        for (col, item) in m.chunks_exact_mut(4).enumerate() {
+        for (col, item) in m.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             for row in 0..4 {
                 item[row] = a[row] * b[col * 4]
                     + a[4 + row] * b[col * 4 + 1]
@@ -160,17 +160,31 @@ impl Mat4 {
         Self { m }
     }
 
+    #[cfg(test)]
     pub fn transform_point(self, p: Vec3) -> Vec3 {
-        let m = &self.m;
-        let x = m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12];
-        let y = m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13];
-        let z = m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14];
-        let w = m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15];
+        let [x, y, z, w] = self.transform_point4(p);
         if w.abs() > 1e-30 {
             Vec3::new(x / w, y / w, z / w)
         } else {
             Vec3::new(x, y, z)
         }
+    }
+
+    // 齐次变换：返回 `[x, y, z, w]`，**不做 w 除**。
+    //
+    // 透视投影下 `w` 就是「沿视线的深度」（本项目 `perspective` 的第四行是 `-1`）。
+    // 判"点在相机前还是后"只能看 `w` 的符号：一旦除掉 `w`，负号会同时翻转 x/y/z，
+    // 相机后方的点反而落到屏内的镜像位置，`z` 也挤到 1 附近，看着完全合法。
+    //
+    // 只在测试里保留 `transform_point`（除 w 版本），业务代码一律用这个自判 w。
+    pub fn transform_point4(self, p: Vec3) -> [f64; 4] {
+        let m = &self.m;
+        [
+            m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12],
+            m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13],
+            m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14],
+            m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15],
+        ]
     }
 
     /// 视图矩阵：把 eye 映射到原点，`up` 为世界上方向（默认黄道北）。

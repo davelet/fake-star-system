@@ -65,7 +65,7 @@ fn draw_only(camera: &Camera, scene: &Scene, world: &World) {
         ..Default::default()
     };
     let mut out = ctx.run_ui(input, |ui| {
-        draw::draw_scene(ui.painter(), camera, scene, world, r, None);
+        draw::draw_scene(ui.painter(), camera, scene, world, r, None, None);
         draw::draw_scale_bar(ui.painter(), camera, r, r.max.y - 96.0);
     });
     let shapes = core::mem::take(&mut out.shapes);
@@ -180,6 +180,8 @@ fn toggle_matrix_no_crash() {
                                 true_size,
                                 light_on: light,
                                 light_t: if light { 5.0 } else { 0.0 },
+                                light_follow: false,
+                                light_paused: false,
                             };
                             for &d in &dists {
                                 let cam =
@@ -192,6 +194,183 @@ fn toggle_matrix_no_crash() {
             }
         }
     }
+}
+
+/// 自动跟踪：光圈变大时拉远视角；鼠标拖动退出；再开启重新限制回光圈。
+#[test]
+fn light_follow_tracks_then_yields_to_drag() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    frame_events(&ctx, &mut app, 0.0, Vec::new());
+    let d_before = app.camera_state().dist;
+
+    // 光圈半径 ~200 AU，远超当前视野 → 跟踪应接管并把相机拉远
+    app.set_light_demo(true, true, 100_000.0);
+    frame_events(&ctx, &mut app, 1.0 / 60.0, Vec::new());
+    let d_track = app.camera_state().dist;
+    assert!(
+        d_track > d_before,
+        "跟踪应拉远相机: {d_before} -> {d_track}"
+    );
+    assert!(app.light_follow(), "此时应处于跟踪状态");
+
+    // 画布上拖一下 → 用户接管，跟踪退出
+    let start = rect().center();
+    frame_events(&ctx, &mut app, 2.0 / 60.0, press_at(start));
+    frame_events(
+        &ctx,
+        &mut app,
+        3.0 / 60.0,
+        vec![egui::Event::PointerMoved(start + Vec2::new(60.0, 0.0))],
+    );
+    assert!(!app.light_follow(), "鼠标拖动应退出自动跟踪");
+    let d_manual = app.camera_state().dist;
+
+    let release = vec![egui::Event::PointerButton {
+        pos: start + Vec2::new(60.0, 0.0),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Default::default(),
+    }];
+    frame_events(&ctx, &mut app, 4.0 / 60.0, release);
+    app.set_light_demo(true, false, 200_000.0); // 光圈继续暴涨
+    frame_events(&ctx, &mut app, 5.0 / 60.0, Vec::new());
+    assert!(
+        (app.camera_state().dist - d_manual).abs() < 1e-6,
+        "退出后不该再被光圈牵引"
+    );
+
+    // 再点一次（测试钩子模拟按钮重开）→ 重新把光圈限制回屏幕内
+    app.set_light_demo(true, true, 200_000.0);
+    frame_events(&ctx, &mut app, 6.0 / 60.0, Vec::new());
+    assert!(
+        app.camera_state().dist > d_manual,
+        "重新开启应立即拉远到光圈外"
+    );
+}
+
+/// 暂停冻结光行时间但保留光膜；继续后从暂停处接着走。
+#[test]
+fn pause_freezes_light_time_and_resume_continues() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    app.set_light_demo(true, false, 1000.0);
+    frame_events(&ctx, &mut app, 0.0, Vec::new());
+    let running = app.light_t();
+    assert!(running > 1000.0, "未暂停时光行时间应增长");
+
+    app.set_light_paused(true);
+    frame_events(&ctx, &mut app, 0.5, Vec::new());
+    let frozen = app.light_t();
+    for i in 1..4 {
+        frame_events(&ctx, &mut app, 0.5 + i as f64, Vec::new());
+    }
+    assert!(
+        (app.light_t() - frozen).abs() < 1e-9,
+        "暂停期间光行时间必须不变: {frozen} -> {}",
+        app.light_t()
+    );
+
+    app.set_light_paused(false);
+    frame_events(&ctx, &mut app, 5.0, Vec::new());
+    assert!(
+        app.light_t() > frozen,
+        "继续后应从暂停处接着增长: {frozen} -> {}",
+        app.light_t()
+    );
+}
+
+/// 面板上的「暂停/继续」按钮可真实点击，文案随状态切换。
+#[test]
+fn pause_button_toggles_label() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    frame_events(&ctx, &mut app, 0.0, Vec::new());
+    let out = frame_events(&ctx, &mut app, 0.5, Vec::new());
+    let btn = out
+        .shapes
+        .iter()
+        .find_map(|s| {
+            if let egui::Shape::Text(t) = &s.shape
+                && t.galley.text().contains("暂停")
+            {
+                return Some(t.pos + t.galley.size() * 0.5);
+            }
+            None
+        })
+        .expect("控制面板应绘制「暂停」按钮");
+    let press = |p: Pos2, down: bool| {
+        vec![
+            egui::Event::PointerMoved(p),
+            egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed: down,
+                modifiers: Default::default(),
+            },
+        ]
+    };
+    frame_events(&ctx, &mut app, 1.0, press(btn, true));
+    frame_events(&ctx, &mut app, 1.5, press(btn, false));
+    assert!(app.light_paused(), "点「暂停」应进入暂停");
+
+    // 暂停后按钮文案变成「继续」，点它恢复
+    let out = frame_events(&ctx, &mut app, 2.0, Vec::new());
+    let resume = out
+        .shapes
+        .iter()
+        .find_map(|s| {
+            if let egui::Shape::Text(t) = &s.shape
+                && t.galley.text().contains("继续")
+            {
+                return Some(t.pos + t.galley.size() * 0.5);
+            }
+            None
+        })
+        .expect("暂停后按钮应显示「继续」");
+    frame_events(&ctx, &mut app, 2.5, press(resume, true));
+    frame_events(&ctx, &mut app, 3.0, press(resume, false));
+    assert!(!app.light_paused(), "点「继续」应恢复播放");
+}
+
+/// 「自动跟踪」按钮本身可点击，且面板点击不该被当成画布拖动而立刻退出。
+#[test]
+fn auto_tracking_button_toggles_without_canvas_drag() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    frame_events(&ctx, &mut app, 0.0, Vec::new());
+    let out = frame_events(&ctx, &mut app, 0.5, Vec::new());
+    assert!(!app.light_follow());
+    let btn = out
+        .shapes
+        .iter()
+        .find_map(|s| {
+            if let egui::Shape::Text(t) = &s.shape
+                && t.galley.text().contains("自动跟踪")
+            {
+                return Some(t.pos + t.galley.size() * 0.5);
+            }
+            None
+        })
+        .expect("控制面板应绘制「自动跟踪」按钮文字");
+
+    let press = |p: Pos2, down: bool| {
+        vec![
+            egui::Event::PointerMoved(p),
+            egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed: down,
+                modifiers: Default::default(),
+            },
+        ]
+    };
+    frame_events(&ctx, &mut app, 1.0, press(btn, true));
+    frame_events(&ctx, &mut app, 1.5, press(btn, false));
+    assert!(
+        app.light_follow(),
+        "点面板按钮应开启自动跟踪，且不该被画布拖动检测立刻关掉"
+    );
 }
 
 /// 光速演示：光圈扫过所有尺度。
@@ -210,6 +389,55 @@ fn light_demo_all_scales_no_crash() {
             draw_only(&cam, &scene, &world);
         }
     }
+}
+
+/// 光速演示画的是半透明圆盘（6 顶点 + 半径），不是圆环线；且不受黄道膜开关/近景剔除影响。
+#[test]
+fn light_disk_quad_independent_of_membrane() {
+    use crate::world::C_AU_PER_S;
+    let world = World::new();
+    let cam = Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), 52.0);
+    let light_t = 3600.0; // 1 小时 → 约 7 AU，落在 52 AU 视野内
+    let mut scene = Scene {
+        light_on: true,
+        light_t,
+        ..Default::default()
+    };
+    // 关掉黄道膜，光速盘仍要在
+    scene.show_membrane = false;
+    let sd = draw::build_scene(&cam, &scene, &world, rect(), 720.0);
+    assert_eq!(
+        sd.light_disk_verts.len(),
+        6,
+        "光速盘应为两个三角形共 6 个顶点"
+    );
+    assert!(sd.membrane_verts.is_empty(), "黄道膜已关，不该有膜几何");
+    assert!(
+        (sd.light_r - light_t * C_AU_PER_S).abs() < 1e-9,
+        "半径应随光行时间增长"
+    );
+    for v in &sd.light_disk_verts {
+        assert!(
+            v.pos.iter().all(|c| c.is_finite()),
+            "盘顶点非有限: {:?}",
+            v.pos
+        );
+    }
+    // 近景特写（黄道膜被剔除）光速盘照样画；用极早时刻让盘半径落在近景视野内
+    let close = Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), 5.7e-4);
+    let mut close_scene = Scene {
+        light_t: 0.01 / C_AU_PER_S, // 盘半径 0.01 AU，与近景视野同量级
+        ..scene
+    };
+    close_scene.show_membrane = true; // 该近景下黄道膜会被剔除，反证盘独立于它
+    let sd_close = draw::build_scene(&close, &close_scene, &world, rect(), 720.0);
+    assert!(sd_close.membrane_verts.is_empty(), "近景黄道膜应被剔除");
+    assert_eq!(sd_close.light_disk_verts.len(), 6, "近景也该画光速盘");
+    // 关闭演示则完全无几何
+    scene.light_on = false;
+    let sd_off = draw::build_scene(&cam, &scene, &world, rect(), 720.0);
+    assert!(sd_off.light_disk_verts.is_empty(), "关闭演示不该有盘几何");
+    assert_eq!(sd_off.light_r, 0.0);
 }
 
 /// 平移到极端位置再绘制（注视点远离原点）。
@@ -501,7 +729,7 @@ fn sweep_scales_on_varied_rects() {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
-                draw::draw_scene(ui.painter(), &cam, &scene, &world, r, None);
+                draw::draw_scene(ui.painter(), &cam, &scene, &world, r, None, None);
             });
             let shapes = core::mem::take(&mut out.shapes);
             let prims = ctx.tessellate(shapes, out.pixels_per_point);
@@ -871,6 +1099,8 @@ fn all_display_toggles_start_on() {
     assert!(s.show_moons, "卫星默认开");
     assert!(s.true_size, "真实大小默认开");
     assert!(!s.light_on && s.light_t == 0.0, "光速演示默认关");
+    assert!(!s.light_follow, "自动跟踪默认关");
+    assert!(!s.light_paused, "暂停默认关");
 }
 
 /// 轨道只有一层：「轨道」开关打开才画，关掉一根都没有；行星、矮行星共用这层。
@@ -1015,11 +1245,11 @@ fn orbit_hover_picks_the_right_body() {
         "4px 内应仍算贴合"
     );
 
-    // 画布正中（太阳）离所有轨道都远
-    assert!(
-        draw::orbit_at(&cam, &world, &scene, r, r.center(), 7.0).is_none(),
-        "太阳中心不该命中任何轨道"
-    );
+    // 画布正中（太阳）：行星轨道都在 80px 开外，唯一可能贴近的是帕克轨道——
+    // 它的近日点只有 0.046 AU，在这个缩放下距中心约 7~10px，真实物理使然。
+    if let Some(hit) = draw::orbit_at(&cam, &world, &scene, r, r.center(), 7.0) {
+        assert_eq!(hit.name, "帕克太阳探测器", "太阳中心只应命中帕克近太阳轨道");
+    }
 
     // 开关关掉：线不画，也不该拾取
     let hidden = Scene {
@@ -1027,6 +1257,99 @@ fn orbit_hover_picks_the_right_body() {
         ..Scene::default()
     };
     assert!(draw::orbit_at(&cam, &world, &hidden, r, on, 7.0).is_none());
+}
+
+/// 帕克轨道线必须真的画出来并能拾取（同事反馈"只画了小球、没画轨道"时看的是旧代码）。
+/// 拾取与绘制同源，能拾取即证明轨道线已接入 show_orbits 层。
+#[test]
+fn parker_orbit_line_is_drawn_and_pickable() {
+    let world = World::new();
+    let r = rect();
+    let cam = Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), 4.05);
+    let scene = Scene::default();
+    let p = world
+        .probes
+        .iter()
+        .find(|p| p.name.contains("帕克"))
+        .unwrap();
+    let e = p.elem.unwrap();
+
+    // 取轨道上远离太阳的一点（远日点一侧），确保拾到的不是太阳/行星
+    let pts = e.sample_orbit(360, crate::world::now_days());
+    let far = pts
+        .iter()
+        .copied()
+        .max_by(|a, b| a.length().total_cmp(&b.length()))
+        .unwrap();
+    let scr = cam.project(far, &r).expect("帕克轨道应在画面内");
+    let hit = draw::orbit_at(&cam, &world, &scene, r, scr, 7.0).expect("帕克轨道线应可拾取");
+    assert_eq!(hit.name, "帕克太阳探测器", "命中了 {}", hit.name);
+
+    // 轨道开关关掉则不可拾取
+    let hidden = Scene {
+        show_orbits: false,
+        ..Scene::default()
+    };
+    assert!(draw::orbit_at(&cam, &world, &hidden, r, scr, 7.0).is_none());
+}
+
+/// 贴脸看探测器时，三角标记要换成机型草图（旅行者/新视野/帕克各一套线稿）。
+///
+/// 只判"顶点有限"不够：草图是按屏幕像素现算的，参数写错会画出整屏乱线，
+/// 所以顺带比一下图元数量——贴脸必须明显比远处多。
+#[test]
+fn close_up_probe_gets_a_sketch() {
+    // 阈值：跳跃落点处够大，常规视角里不出现
+    assert!(draw::probe_sketch_px(0.05) >= draw::SKETCH_MIN_PX);
+    assert!(draw::probe_sketch_px(4.0) < draw::SKETCH_MIN_PX);
+    assert!(draw::probe_sketch_px(1e-9) <= draw::SKETCH_MAX_PX);
+    assert_eq!(draw::probe_sketch_px(f64::NAN), 0.0);
+
+    let ctx = Context::default();
+    let world = World::new();
+    let scene = Scene::default();
+    let r = rect();
+    let v1 = world
+        .probes
+        .iter()
+        .find(|p| p.name.contains("旅行者 1"))
+        .unwrap()
+        .pos();
+
+    let shapes_at = |dist: f64| -> usize {
+        let cam = Camera::from_pose(v1, 2.30, 25.0_f64.to_radians(), dist);
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(r),
+                ..Default::default()
+            },
+            |ui| {
+                draw::draw_scene(ui.painter(), &cam, &scene, &world, r, None, None);
+            },
+        );
+        out.textures_delta.clear();
+        let n = out.shapes.len();
+        let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+        for p in &prims {
+            if let egui::epaint::Primitive::Mesh(m) = &p.primitive {
+                for v in &m.vertices {
+                    assert!(
+                        v.pos.x.is_finite() && v.pos.y.is_finite(),
+                        "草图顶点非有限: {:?}",
+                        v.pos
+                    );
+                }
+            }
+        }
+        n
+    };
+
+    let far = shapes_at(20.0);
+    let near = shapes_at(0.02);
+    assert!(
+        near > far + 6,
+        "贴脸应多出一整套草图图元：near={near} far={far}"
+    );
 }
 
 /// 超巨圆（半径两万像素、圆心在屏幕外）也要能悬停：以前被 `6..=3*画布` 的半径筛子丢掉。
@@ -1091,6 +1414,367 @@ fn tiny_orbit_is_still_hoverable() {
     let hit =
         draw::orbit_at(&cam, &world, &scene, r, probe, 7.0).expect("小圆穿过光标时必须能命中");
     assert_eq!(hit.name, "月球", "命中了 {} 而不是月球轨道", hit.name);
+}
+
+/// 太到画不出（`r_px > ORBIT_DRAW_MAX_PX`）的巨圆不得被拾取。
+///
+/// 绘制端有上下限，拾取端原来只判下限：贴脸特写时地球轨道有十几万像素、
+/// 一整条都不画，光标停在空地上却能悬停出「地球轨道」，左键还能跳走。
+#[test]
+fn undrawable_giant_orbits_are_not_pickable() {
+    let world = World::new();
+    let r = rect();
+    let scene = Scene::default();
+    let earth = world.body("earth");
+    // 贴脸机位：注视点就在地球上，地球轨道被放大到十几万像素
+    let cam = Camera::from_pose(earth.pos(), 2.30, 5.0_f64.to_radians(), 0.0066);
+    let r_px = earth.dist / cam.au_per_px(&r);
+    assert!(
+        r_px > 40_000.0,
+        "用例应落在「画不出来」的区间，实际 {r_px}px"
+    );
+
+    // 地球就压在自己的轨道上，光标放这儿离椭圆最近——不修的话这里必命中「地球」
+    let probe = cam.project(earth.pos(), &r).expect("地球应仍在画面内");
+    let hit = draw::orbit_at(&cam, &world, &scene, r, probe, 7.0);
+    assert!(
+        hit.as_ref().is_none_or(|h| h.name != "地球"),
+        "画不出来的巨圆不该被拾取，却命中了「地球轨道」"
+    );
+}
+
+/// 巨圆高亮：投影与拾取同源、端点裁进裁剪框之后，仍要真的画出线、且顶点有限。
+///
+/// 这条是护栏而不是复现用例——旧的 `project` 版在同一机位也能画出屏内那一段，
+/// 所以它在修复前同样通过；它防的是"换了投影/裁剪以后高亮整段消失或出 NaN"。
+#[test]
+fn giant_orbit_highlight_shares_the_pick_projection() {
+    let world = World::new();
+    let r = rect();
+    let scene = Scene::default();
+    let neptune = world.body("neptune");
+    let target_r_px = 20_000.0;
+    let au_px = neptune.dist / target_r_px;
+    let dist = au_px * f64::from(r.height()) / (2.0 * (camera::FOV_Y * 0.5).tan());
+    let cam = Camera::from_pose(neptune.pos(), 2.30, 45.0_f64.to_radians(), dist);
+
+    // 先空手跑一帧，拿到本帧所有可点目标，挑一个"不贴任何天体"的轨道点
+    let ctx = Context::default();
+    let mut hits = Vec::new();
+    let mut out = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(r),
+            ..Default::default()
+        },
+        |ui| {
+            hits = draw::draw_scene(ui.painter(), &cam, &scene, &world, r, None, None);
+        },
+    );
+    out.textures_delta.clear();
+
+    let pts = neptune
+        .elem
+        .expect("海王星应有六根数")
+        .sample_orbit(2048, crate::world::now_days());
+    let probe = pts
+        .iter()
+        .filter_map(|w| cam.project(*w, &r))
+        .find(|p| {
+            r.shrink(24.0).contains(*p)
+                && hits
+                    .iter()
+                    .all(|h| !h.rect.expand(10.0).contains(*p) && h.marker.distance(*p) > 30.0)
+        })
+        .expect("巨圆上应有落在屏内、且不贴天体的采样点");
+    let hit = draw::orbit_at(&cam, &world, &scene, r, probe, 7.0).expect("光标在轨道上应命中");
+
+    // 这个机位下两种投影必须存在分歧（否则用例没测到同源问题）
+    let split = hit
+        .pts
+        .iter()
+        .filter(|w| cam.project(**w, &r).is_none() && cam.project_raw(**w, &r).is_some())
+        .count();
+    assert!(
+        split > 0,
+        "巨圆上应有 project 丢弃、project_raw 保留的点，实际 {split}"
+    );
+
+    let mut out = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(r),
+            ..Default::default()
+        },
+        |ui| {
+            draw::draw_scene(
+                ui.painter(),
+                &cam,
+                &scene,
+                &world,
+                r,
+                Some(probe),
+                Some(&hit),
+            );
+        },
+    );
+    let shapes = core::mem::take(&mut out.shapes);
+    // 高亮的描边宽度 1.6 是本项目独一份，用它认高亮画了几段
+    let highlight_pts: usize = shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Path(path) if (path.stroke.width - 1.6).abs() < 1e-6 => {
+                Some(path.points.len())
+            }
+            _ => None,
+        })
+        .sum();
+    assert!(
+        highlight_pts >= 2,
+        "巨圆高亮一条都没画出来（points={highlight_pts}）"
+    );
+
+    let prims = ctx.tessellate(shapes, out.pixels_per_point);
+    out.textures_delta.clear();
+    for (i, p) in prims.iter().enumerate() {
+        assert!(
+            p.clip_rect.is_finite(),
+            "第 {i} 个图元 clip_rect 非有限: {:?}",
+            p.clip_rect
+        );
+        if let egui::epaint::Primitive::Mesh(mesh) = &p.primitive {
+            for v in &mesh.vertices {
+                assert!(
+                    v.pos.x.is_finite() && v.pos.y.is_finite(),
+                    "高亮顶点非有限: {:?}",
+                    v.pos
+                );
+            }
+        }
+    }
+}
+
+/// 标签按深度淡出：近的满亮，越远越淡，且严格单调。
+///
+/// 归一化用 `dist_cam / camera.dist`，所以结论对任意缩放下都成立，
+/// 不依赖某个预设的具体 AU 数。
+#[test]
+fn label_fade_shrinks_with_depth() {
+    let cam = Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), 4.05);
+    let near = draw::label_fade(&cam, Vec3::new(0.0, 1.0, 0.0)); // 地球，约 0.5 倍视距
+    let mid = draw::label_fade(&cam, Vec3::new(30.0, 0.0, 0.0)); // 海王星，约 8 倍视距
+    let far = draw::label_fade(&cam, Vec3::new(268_000.0, 0.0, 0.0)); // 比邻星，约 7 万倍
+
+    assert!((near - 1.0).abs() < 1e-6, "注视平面附近应满亮，实际 {near}");
+    assert!(mid < 1.0, "中景该开始淡出，实际 {mid}");
+    assert!(mid > far, "中景应比远景亮：mid={mid} far={far}");
+    assert!(mid > 0.5, "中景不该糊成一片，实际 {mid}");
+    assert!(far <= 0.2, "远景应基本淡出，实际 {far}");
+    assert!(
+        far >= draw::LABEL_MIN_ALPHA - 1e-6,
+        "不应低于下限，实际 {far}"
+    );
+
+    // 单调：距离越大，alpha 只降不升
+    let mut prev = 1.0_f32;
+    let mut d = 0.5_f64;
+    while d < 1e7 {
+        let a = draw::label_fade(&cam, Vec3::new(0.0, 0.0, d));
+        assert!(a <= prev + 1e-6, "d={d} 处 alpha 反弹：{prev} → {a}");
+        prev = a;
+        d *= 1.7;
+    }
+}
+
+/// 淡出必须真的落到绘制上：同一个视角里既有满亮的近景标签，也有淡掉的远景标签。
+///
+/// 只测 `label_fade` 的话，"算了但没传进 `Color32`"这种接线错误照样能过；
+/// 只判"存在淡的标签"也不行——1 AU 处的阋神星本来就会淡，测不出恒星那一路。
+/// 所以按**绘制顺序**取：恒星副标题（含「光年」）紧挨着它自己的名字。
+#[test]
+fn distant_labels_are_actually_drawn_fainter() {
+    let ctx = Context::default();
+    let world = World::new();
+    let scene = Scene::default();
+    let r = rect();
+    // 内太阳系视角：行星在注视平面附近，恒星在几光年外
+    let cam = Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), 4.05);
+    let mut out = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(r),
+            ..Default::default()
+        },
+        |ui| {
+            draw::draw_scene(ui.painter(), &cam, &scene, &world, r, None, None);
+        },
+    );
+    out.textures_delta.clear();
+
+    let labels: Vec<(&str, u8)> = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => {
+                let a = t.galley.job.sections.first()?.format.color.a();
+                Some((t.galley.job.text.trim(), a))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let earth = labels
+        .iter()
+        .find(|(t, _)| *t == "地球")
+        .map(|(_, a)| *a)
+        .expect("地球的标签没画出来");
+    assert_eq!(earth, 255, "1 AU 处的地球标签应满亮");
+
+    let star = labels
+        .iter()
+        .position(|(t, _)| t.contains("光年"))
+        .expect("这颗视角里没有恒星标签，用例失效");
+    let (star_name, star_name_a) = labels[star - 1]; // 名字紧挨在副标题前
+    let star_sub_a = labels[star].1;
+    assert!(
+        star_name_a < 120 && star_sub_a < 120,
+        "几十光年外的恒星标签应已淡出：{star_name} alpha={star_name_a}，副标题 alpha={star_sub_a}"
+    );
+    assert!(
+        star_name_a < earth,
+        "远景 {star_name}({star_name_a}) 不该比近景地球({earth}) 还亮"
+    );
+}
+
+/// 相机后方的点是"镜像"投到屏内的：除 w 之后 z 挤到 1 附近，
+/// 原来的 `z` 判据（`-1..1.5`）一律放行，屏幕中央凭空多出幽灵天体。
+#[test]
+fn behind_camera_point_is_not_projected() {
+    let r = rect();
+    let cam = Camera::from_pose(Vec3::ZERO, 2.30, 5.0_f64.to_radians(), 4.05);
+    let eye = cam.eye();
+    let fwd = (cam.target - eye).normalized();
+    for d in [1e-6, 1e-3, 1.0, 100.0] {
+        let behind = eye - fwd * d;
+        assert!(
+            cam.project_raw(behind, &r).is_none(),
+            "正后方 {d} AU 仍被投影到屏内"
+        );
+        assert!(
+            cam.project(behind, &r).is_none(),
+            "正后方 {d} AU 仍有屏幕坐标"
+        );
+        let front = eye + fwd * d;
+        assert!(cam.project_raw(front, &r).is_some(), "正前方 {d} AU 被误杀");
+    }
+}
+
+/// 相机后方的天体不得产生任何命中框（标签、标记圈都走同一条投影）。
+#[test]
+fn behind_camera_bodies_produce_no_hits() {
+    let world = World::new();
+    let r = rect();
+    let scene = Scene::default();
+    let cam = Camera::from_pose(Vec3::ZERO, 2.30, 5.0_f64.to_radians(), 0.0066);
+    let eye = cam.eye();
+    let fwd = (cam.target - eye).normalized();
+
+    let behind: Vec<&str> = world
+        .bodies
+        .iter()
+        .filter(|b| b.id != "sun")
+        .filter(|b| (b.pos() - eye).dot(fwd) <= 0.0)
+        .map(|b| b.id)
+        .collect();
+    assert!(
+        !behind.is_empty(),
+        "机位应把至少一颗天体甩到相机后方，否则用例没有意义"
+    );
+    for b in world.bodies.iter().filter(|b| behind.contains(&b.id)) {
+        assert!(
+            cam.project(b.pos(), &r).is_none(),
+            "{} 在相机后方，却仍有屏幕坐标",
+            b.name
+        );
+    }
+
+    let ctx = Context::default();
+    let input = RawInput {
+        screen_rect: Some(r),
+        ..Default::default()
+    };
+    let mut hits = Vec::new();
+    let mut out = ctx.run_ui(input, |ui| {
+        hits = draw::draw_scene(ui.painter(), &cam, &scene, &world, r, None, None);
+    });
+    out.textures_delta.clear();
+    for h in &hits {
+        assert!(
+            (h.world - eye).dot(fwd) > 0.0,
+            "命中框落在了相机后方（世界坐标 {:?}）",
+            h.world
+        );
+    }
+}
+
+/// 左键点轨道线 → 相机飞到那条轨道上的天体（贴脸特写）。
+#[test]
+fn click_orbit_jumps_to_that_body() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    // 先把 2s 启动推镜跑完：相机还在动时量出来的屏幕点，过一帧就偏了
+    for i in 0..28 {
+        frame_events(&ctx, &mut app, i as f64 * 0.2, Vec::new());
+    }
+    let cam = app.camera_state();
+    assert!(!cam.flying, "启动推镜应已结束");
+
+    let r = rect();
+    let world = World::new();
+    let earth = world.body("earth");
+    let scene = Scene::default();
+    let panels = app.panel_rects().to_vec();
+
+    // 在地球轨道上找一个屏幕点：不在面板下、不贴着标签/标记，且拾取结果确实是地球轨道
+    let pts = earth
+        .elem
+        .expect("地球应有六根数")
+        .sample_orbit(720, crate::world::now_days());
+    let probe = pts
+        .iter()
+        .filter_map(|w| cam.project(*w, &r))
+        .find(|p| {
+            !panels.iter().any(|q| q.contains(*p))
+                && app.hits().iter().all(|h| !h.rect.expand(8.0).contains(*p))
+                && draw::orbit_at(&cam, &world, &scene, r, *p, crate::app::ORBIT_HOVER_TOL)
+                    .is_some_and(|h| h.name == "地球")
+        })
+        .expect("应能在地球轨道上找到一处可点的空位");
+
+    let press = |p: Pos2, down: bool| {
+        vec![
+            egui::Event::PointerMoved(p),
+            egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed: down,
+                modifiers: Default::default(),
+            },
+        ]
+    };
+    frame_events(&ctx, &mut app, 6.0, press(probe, true));
+    frame_events(&ctx, &mut app, 6.02, press(probe, false));
+
+    let c = app.camera_state();
+    let want = earth.pos();
+    assert!(
+        (c.fly_target - want).length() < 1e-9,
+        "点轨道应跳到地球: fly_target={:?} want={want:?}",
+        c.fly_target
+    );
+    assert!(c.flying, "应处于飞行中");
+    assert!(
+        c.fly_dist < 0.01,
+        "跳到地球应是特写（0.01 AU 内），实际 {:.4} AU",
+        c.fly_dist
+    );
 }
 
 /* ============================ 立体坐标系 ============================ */
@@ -1206,7 +1890,7 @@ fn scene_exposes_hit_targets() {
     };
     let mut hits = Vec::new();
     let mut out = ctx.run_ui(input, |ui| {
-        hits = draw::draw_scene(ui.painter(), &cam, &scene, &world, r, None);
+        hits = draw::draw_scene(ui.painter(), &cam, &scene, &world, r, None, None);
     });
     out.textures_delta.clear();
 
