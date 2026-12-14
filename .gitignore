@@ -1,1 +1,4 @@
 /target
+/.workbuddy/
+# 审查/笔记类工具的导出文件，不进仓库
+*.miora

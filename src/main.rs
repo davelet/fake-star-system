@@ -13,6 +13,7 @@ mod draw;
 mod linalg;
 mod render3d;
 mod sky;
+mod typeahead;
 mod world;
 
 #[cfg(test)]

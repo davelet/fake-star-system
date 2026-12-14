@@ -1,162 +1,229 @@
-# fake star system · 缩放视图（桌面版）
+# fake star system
 
-从太阳表面到几光年外的邻近恒星连续缩放的天文可视化工具。
-**所有半径、轨道、距离均为真实值**，天体不足 1 像素时才改画位置标记。
+An interactive, real-scale map of the solar system and its immediate stellar neighbourhood.
 
-技术栈：Rust + [egui / eframe](https://github.com/emilk/egui) 0.38（wgpu 渲染）。
+`fake star system` is a desktop visualisation that lets you zoom continuously from the surface of the Sun, through the orbits of the planets and the heliosphere, out to nearby stars, the Galactic Centre and the galaxies of the Local Group — over twelve orders of magnitude in one scene. Every radius, orbit and distance is derived from real values; when an object becomes smaller than a pixel the program switches to a labelled marker instead of silently inflating it.
 
-## 运行
+The application is written in Rust with [egui / eframe](https://github.com/emilk/egui) 0.38 and a custom wgpu rendering pipeline. It runs as a borderless fullscreen window on Windows, Linux and macOS.
 
-**双击 `run.bat`**（项目根目录）即可：自动编译 **debug** 并全屏启动，控制台随即关闭。
-已在运行时再次双击不会重复启动。日常开发用 debug（编译快、stderr 日志可见）；
-需要性能更好的二进制时用 `cargo build --release` 自行编译。
+---
 
-命令行方式：
+## Screenshots
+
+All screenshots below were captured from a development build at 1536 × 864.
+
+### The default view
+
+![Default view of fake star system: planets, orbital lines, probe labels, readout panel and preset controls](docs/screenshots/main-interface.png)
+
+The default camera looks down on the inner and middle solar system. The upper-left panel shows the current scale, the lower-left panel holds the presets and display switches, and the right-hand panel lists every catalogued body. Orbital lines are drawn from Keplerian elements; clicking one flies the camera to the body on that orbit.
+
+### Inner solar system and Parker Solar Probe
+
+![Inner solar system with the highly eccentric orbit of Parker Solar Probe](docs/screenshots/inner-system.png)
+
+The **Inner Solar System** preset shows Earth, Venus, Mercury and the extremely elongated orbit of Parker Solar Probe. Its label reports the live heliocentric distance (about 0.42 AU in this frame) and the mission note. The probe is the only spacecraft in the catalogue that actually orbits the Sun: its position is solved from Kepler's equation for the current time rather than being a fixed point in the sky.
+
+### Type-to-search
+
+![Type-to-search HUD after typing ma, showing a ranked result list and selected target](docs/screenshots/type-search.png)
+
+Typing letters anywhere in the scene opens a compact search HUD at the top centre. Results are ranked by match quality, object class and distance; arrow keys change the selection, Enter or Space jumps to it, Escape cancels. A breathing ring or an edge arrow marks the selected target before you commit to the jump. The HUD also names the field that matched — `英文`, `拼音`, `拼音首字母` or `中文名` — and underlines the matching characters.
+
+> **Note:** type-to-search is present in the current source tree and will be included in the next tagged release. The binaries attached to `v0.1.0` were built before that change. The screenshot above predates the match-reason line.
+
+### Speed-of-light demonstration
+
+![Golden translucent light membrane expanding from the Sun with a brighter wavefront](docs/screenshots/light-speed.png)
+
+The light-speed demo emits a golden translucent membrane from the Sun. The radius equals elapsed time multiplied by the speed of light, and a brighter band marks the advancing wavefront. The side panel reports how far the light has travelled and which objects it has already reached.
+
+### Solar surface
+
+![Close-up of the Sun at the Solar Surface preset](docs/screenshots/solar-surface.png)
+
+The **Solar Surface** preset places the camera just outside the photosphere. At this scale the readout switches to kilometres and the scale bar shows the light travel time across the screen in seconds.
+
+---
+
+## Getting started
+
+### Prebuilt binaries
+
+Version `v0.1.0` is published on the [Releases page](https://github.com/davelet/fake-star-system/releases/tag/v0.1.0) with three binaries:
+
+- `fake-star-system-windows-x86_64.exe`
+- `fake-star-system-linux-x86_64`
+- `fake-star-system-macos-aarch64`
+
+Download the binary for your platform, make it executable on Unix-like systems, and run it. The program opens a fullscreen, borderless, non-resizable window.
+
+### Running from source
+
+On Windows, double-click `run.bat` in the project root. It compiles a debug build and starts the application fullscreen; double-clicking it again while the program is running will not spawn a second instance. The debug build keeps a console attached, which is useful for diagnostics.
+
+From a terminal:
 
 ```bash
 cargo run
 ```
 
-启动后为全屏无标题栏窗口，按 `Esc` 或点左上角「关闭 (Esc)」退出。
-
-release 版是 GUI 子系统（`windows_subsystem = "windows"`），启动不会拖一个黑色控制台窗口；
-代价是 release 下启动时没有 stderr，`FAKE_SELFTEST` 的 `[selftest]` 运行日志会直接丢掉（它走 stderr，**不进** crash.log）；
-debug 版（即 `run.bat` 默认）带控制台，实时日志可见。crash.log 里只有 panic 现场。
-
-崩溃日志位置（按优先级，取第一个能写的）：
-
-1. `%LOCALAPPDATA%\fake-star-system\crash.log`
-2. 可执行文件同目录的 `fake-star-system-crash.log`
-3. 系统临时目录
-
-文件超过 1 MiB 会从头覆盖，避免反复崩溃写满磁盘。
-
-本机工具链注意：项目内 `rust-toolchain.toml` 已固定 `stable-x86_64-pc-windows-gnu`。
-原因是本机未安装 Visual Studio，且 PATH 上的 `link.exe` 是 PortableGit 自带的链接工具
-（不是 MSVC 链接器），msvc 工具链会链接失败。mingw64 的 gcc 在 `D:\Program Files\msys64\mingw64\bin`。
-
-## 操作
-
-| 操作 | 方式 |
-|---|---|
-| 环绕 | 左键拖动：水平转方位角、垂直转俯仰角 |
-| 平移 | Shift + 拖动、右键拖动或中键拖动，或方向键 |
-| 缩放 | 滚轮 / 触控板 / 双指捏合，以光标为锚点平滑缩放 |
-| 快捷缩放 | `+` `−`，`0` 回到内太阳系 |
-| 预设视图 | 左下角按钮：太阳表面 / 内太阳系 / 八大行星 / 柯伊伯带 / 日球层·旅行者 / 奥尔特云 / 邻近恒星 / 银河系地标 |
-| 天体列表 | 右侧面板，点击任意天体，自动把它和太阳同框 |
-| 右键跳转 | 右键点星体的标签或标记，平滑滑过去；悬停时有「右键跳转」提示 |
-| 立体坐标系 | 右下角小坐标系：悬停读世界坐标；点轴上一点把注视点搬过去（点圆心回太阳） |
-| 轨道悬停 | 悬停任意天体轨道线（行星/矮行星/卫星）会加粗高亮并提示「火星轨道 点击跳转」 |
-| 轨道跳转 | 左键点任意一条轨道线，相机飞到那条轨道上的天体（贴脸特写，和右键点标签同一个落点） |
-| 退出 | `Esc`，或左上角「关闭 (Esc)」按钮 |
-
-启动时有一段 2 秒运镜（八大行星全景 → 内太阳系，只推近不改朝向），
-任何拖动、缩放或预设操作都会立即打断它。
-
-## 显示开关
-
-- **黄道膜**（默认开）：几乎透明的黄道平面，掠射/穿越黄道面时轻微起雾发亮；
-  透明度压得很低（0.028 底 + 掠射提亮，上限 0.45），且相机进到 0.05 AU 以内不再绘制——
-  否则特写行星时这张 ±2400 AU 的薄纱会以近乎共面的角度糊满全屏
-- **轨道**（默认开）：**唯一一层**轨道线，行星、矮行星、大卫星共用，全部由这一个开关控制。
-  线沿各自开普勒椭圆采样（星球始终压在自己的线上），行星 1px、透明度 0.28，卫星更淡 0.16；
-  悬停任意一条会加粗高亮并在光标旁报出名字（「水星轨道」「月球轨道」）；
-  左键点它就跳到那条轨道上的天体（和右键点标签同一个贴脸落点）。
-  覆盖两个极端：屏幕上只有一两像素的小圆、半径两万像素且圆心在屏幕外的巨圆，都能悬停命中。
-- **标签**：天体名称 + 距离/直径（带矩形避让；按离相机的远近淡出——注视平面 3 倍视距内满亮，
-  60 倍以外只剩 15% 不透明度，免得远处的标签压住近处的）
-- **卫星**：月球、木卫一~四、土卫六、海卫一、卡戎
-- **星空背景**：球壳星点 + 银河带辉光，随缩放轻微胀缩（大跨度换挡时背景跟着"呼吸"）
-- **真实大小**：按真实半径绘制；关闭或天体过小时画标记圈（大小不按比例）。
-  真实大小模式下的亚像素标记按真实半径**对数**映射（1.0~3.3px，太阳满标），
-  地球 ≈2.2px 并带一圈淡光晕——不再是一个像素点
-- **光速演示**：从太阳发出金黄半透明光膜，可调加速倍率（1× 实时 ~ 100 亿×），实时显示光已传播时间与已到达天体
-- **暂停/继续**：按钮在「暂停」与「继续」间切换；暂停时光膜停在当时大小不再扩大，继续后从原处接着传播。关掉演示再开会自动回到播放状态
-- **自动跟踪**：倍率高、视角近时光圈会瞬间冲出屏幕；开启后视野随光圈扩大自动拉远并回到太阳中心，鼠标拖动/滚轮缩放/点击跳转即退出，再点一次重新把光圈限制回屏幕内
-
-## 缩放跨度
-
-约 12 个数量级（1e-7 ~ 3e6 像素 / AU）：
-
-- 太阳表面（太阳占半个屏幕）
-- 地球 + 月球、木星及其伽利略卫星
-- 八大行星轨道（海王星 30 AU）
-- 柯伊伯带（30–50 AU）、终端激波（94 AU）、日球层顶（120 AU）
-- 旅行者 1 号（173 AU ≈ 1 光日）、旅行者 2 号（约 144 AU）、新视野号（约 64 AU）
-- 帕克太阳探测器：唯一**绕日运行**的探测器，极扁椭圆（a=0.388、e=0.8814、i=3.4°、88 天一圈，
-  近日点 0.046 AU / 远日点 0.73 AU）。位置按当前时刻的开普勒方程算出，标签显示实时日心距；
-  在「内太阳系」预设下可见其轨道线（受「轨道」开关控制，可悬停/点击跳转）
-- 探测器**贴脸时画机身线稿**：屏幕上长边 ≥16 px 就从三角标记换成对应机型（旅行者＝抛物面天线 +
-  十边形舱体 + 电源吊臂 + 科学平台；新视野号＝大天线 + 舱体 + 侧面 RTG；帕克＝隔热罩 + 舱体 +
-  两块小翼）。0.05 AU 的跳跃落点约 110 px，再近封顶 300 px。姿态是固定屏幕朝向、按像素绘制，
-  属于图鉴式示意，不是渲染体；远处的探测器仍是一个三角点。
-- 奥尔特云（2,000–100,000 AU）
-- 邻近恒星（比邻星 4.25 光年、南门二、天狼星、织女星……）
-- 远距离地标（昴星团、猎户座大星云、天津四、银河系中心 26,670 光年）
-
-## 代码结构
-
-| 文件 | 职责 |
-|---|---|
-| `data/world.json` | **天体数据唯一来源**（天体/卫星/探测器/恒星/区域带/壳层），改数据只改这里 |
-| `build.rs` | 打包时把 `data/world.json` gzip 压缩嵌入二进制（构建期校验 JSON 语法） |
-| `src/world.rs` | 外部数据装载（运行时解压解析）、RA/Dec→黄道坐标换算、开普勒星历、距离/光行时格式化 |
-| `src/linalg.rs` | 向量/矩阵（f64）、look_at / perspective |
-| `src/camera.rs` | 轨道相机（环绕/平移/锚点缩放）、平滑飞行与定时运镜（tween） |
-| `src/render3d.rs` | wgpu 离屏管线（球体实例化/线框/黄道膜）与回贴 |
-| `src/draw.rs` | 3D 场景构建 + 叠加层（标签避让/亚像素标记/轨道线/立体坐标系/比例尺/命中） |
-| `src/sky.rs` | 背景星空（球壳星点 + 银河带辉光，随缩放轻微胀缩） |
-| `src/app.rs` | 输入处理、浮动面板（读数/控制/列表）、预设、启动运镜、光速演示 |
-| `src/main.rs` | eframe 入口 |
-
-## 数据说明
-
-- 天体数据的唯一来源是 `data/world.json`（人可编辑），打包时 gzip 压缩嵌入 exe
-  （6 KB → 1.8 KB），运行时解压解析——改数据后重新 `cargo build --release` 即可生效
-- 行星/卫星位置由**轨道六根数经开普勒方程**计算（含真实偏心率与轨道倾角，如冥王星偏心 0.25、倾角 17°）；
-  轨道线默认打开，位置本身即真实轨道上的点
-- 恒星按赤经/赤纬换算到黄道坐标，**沿黄经方向放到真实距离处**，标签标注偏离黄道面的黄纬
-- 星际探测器距离为 2026 年前后估算值；旅行者 1 号 173.1 AU 对应 2026-11-18 抵达 1 光日
-- 帕克按轨道根数近似计算，非精密星历：a/e/i 取任务发布值，相位以 2026-12-01 第 30 次近日点
-  校准（M=0），升交点/近日点幅角（Ω≈74.9°、ω≈31.9°）由 2026-12-11 的观测位置
-  （RA 17h17m31s、Dec −23°23′50″ → 黄经 260.26°、黄纬 −0.316°）反解，测试已锁定该方位；
-  换用 Horizons 瞬时根数时须同步更新这两个角与方位测试
-- 半径取平均半径，单位 km
-- 球体表面**不加载纹理**：地球的海陆/冰盖/云、岩石行星的斑驳与极冠、气态行星的纬向带纹
-  都由片元着色器按物体空间坐标现算（`SPHERE_WGSL` 里的 `earth_surface` /
-  `rocky_surface` / `gas_surface`），随缩放和远近自动跟随，也没有外部资源依赖
-- 距离单位按量级自动切换，阈值互不重叠：`<0.01 AU` 用 km，`0.01–100 AU` 用 AU，
-  `100 AU–1 万 AU` 用带千分位的 AU，`1 万 AU–1 光年` 用万 AU，`≥1 光年` 用光年
-- 卫星列表显示**到母星**的距离（月球 → 384,4xx km），不是日心距
-
-## 后续可做
-
-- [ ] 真实星历：`hifitime` + `anise` 计算行星/探测器按日期的真实位置，冥王星画真实椭圆轨道
-- [ ] 鼠标悬停读取世界坐标（`world_of` 已预留）
-- [ ] 打包：`cargo-packager` 出 Windows / macOS / Linux 安装包
-- [ ] 保留同一份代码编译成 WASM 出网页版（eframe 原生支持）
-
-## 质量检查
+For a faster, console-free executable:
 
 ```bash
-cargo fmt --check    # 必须零差异
-cargo clippy --all-targets   # 必须零警告
+cargo build --release
+```
+
+Press `Esc` or click **关闭 (Esc)** in the upper-left panel to exit. The release build uses the Windows GUI subsystem, so it does not open a black console window; the trade-off is that diagnostic output written to stderr is discarded in release mode.
+
+### Toolchain notes
+
+The repository pins `stable-x86_64-pc-windows-gnu` in `rust-toolchain.toml`. This is a machine-specific workaround: the development machine has no Visual Studio installation and its `PATH` contains a PortableGit `link.exe` that is not the MSVC linker. CI is not affected — the workflow installs the official stable toolchain for each platform and overrides the local pin.
+
+### Crash logs
+
+If the program panics, a report is written to the first writable location among:
+
+1. `%LOCALAPPDATA%\fake-star-system\crash.log` on Windows, or `$XDG_STATE_HOME/fake-star-system/crash.log` on Linux
+2. `fake-star-system-crash.log` next to the executable
+3. the system temporary directory
+
+Logs are capped at 1 MiB and overwritten from the beginning when they grow beyond that, so repeated crashes cannot fill the disk.
+
+---
+
+## Navigation and interaction
+
+The camera is an orbit camera around a movable look-at point. You can rotate, pan and zoom continuously; there is no discrete "level" change when crossing scale boundaries.
+
+| Action | Input |
+|---|---|
+| Orbit | Left-drag: horizontal for azimuth, vertical for elevation. The elevation does not stop at the poles: dragging past ±90° folds over to the other side, so the sky can be turned over indefinitely |
+| Pan | Shift + drag, right-drag, middle-drag, or the arrow keys |
+| Zoom | Mouse wheel, trackpad scroll or pinch; anchored under the cursor |
+| Quick zoom | `+` and `-`; `0` returns to the Inner Solar System preset |
+| Preset views | Buttons in the lower-left panel |
+| Body list | Click any name in the right-hand panel to fly there: bodies are framed with the Sun, galaxies by their own disk |
+| Right-click jump | Right-click a body label or marker for a smooth close-up; right-click a galaxy to pull up to about five disk radii, where its spiral arms fill the view |
+| Solar System direction | When the Solar System leaves the frame, a small round badge sits on the canvas edge pointing toward it, labelled with the distance (and "behind" when it is behind the camera); click it to swing the view around the current target until the Solar System is back in frame, keeping the distance |
+| Orbit hover / jump | Hover an orbit to highlight and name it; left-click to fly to the body on that orbit |
+| 3D gizmo | Hover the lower-right axis widget to read world coordinates; click an axis to move the look-at point, click its centre to return to the Sun |
+| Type-to-search | Type letters anywhere; Enter/Space to jump, arrows to change selection, Esc to cancel |
+| Exit | `Esc`, or the **关闭 (Esc)** button |
+
+A two-second opening camera move pushes in from the eight-planet overview to the inner solar system. Any drag, zoom or preset click interrupts it immediately.
+
+### Type-to-search in detail
+
+There is no text input box. Key events are read from the global egui event stream, so the first letter starts a session directly. Each catalogue entry in `data/world.json` carries two search keys: `en` for the English name and `py` for the pinyin syllables (`huo xing`). Pinyin initials are derived from those syllables at startup, so `mars`, `huoxing`, `hx` and even `火星` typed through a Chinese IME all resolve without a hard-coded index.
+
+Matching has five tiers: English prefix, pinyin prefix, onset (the start of a word or syllable, which covers exact pinyin initials such as `hx` → 火星), substring, then subsequence. A single-letter query stops after the onset tier: `a` sits inside almost every pinyin syllable, so allowing substring and subsequence there would return nearly the whole catalogue instead of a shortlist. Within the three prefix tiers the shorter search key wins, which is what keeps `yinhe` on 银河系 rather than the longer 银河系中心; after that, results are sorted by tier, object class (Sun, planet, dwarf planet, moon, probe, star, region, galaxy, view) and heliocentric distance, so the most prominent objects surface first.
+
+The HUD prints why the selected entry matched — `英文`, `拼音`, `拼音首字母` or `中文名` — and underlines the exact characters responsible, so a surprising hit explains itself instead of making you guess. A character that would empty the result set is rejected and the query flashes red, which keeps the search out of dead states. Repeated key events from holding a key down are ignored.
+
+During a search, navigation keys are consumed before the camera's input handler sees them, so arrow keys never move the scene while you are changing selection. A mouse press cancels the search and is swallowed for that click, preventing "click away to dismiss" from also moving the look-at point. The HUD's rectangle is registered as a panel, so hovering it does not trigger canvas hover effects.
+
+### Light-speed demonstration
+
+The demo is off by default because it is an animation rather than a layer. The lower-left panel contains the toggle, six speed steps (`1x`, `1 thousand x`, `1 million x`, `100 million x`, `10 billion x`, `1 trillion x`), an **自动跟踪** (auto-follow) button and a **暂停 / 继续** (pause / resume) button.
+
+- **Auto-follow** keeps the expanding ring inside the viewport. Each frame it computes the camera distance needed for the current radius, pulls the camera back only when necessary, and re-centres on the Sun. Mouse drags, wheel zoom, arrow-key movement and click-to-jump all exit follow mode; clicking the button again re-fits the ring immediately.
+- **Pause / resume** freezes the light travel time while leaving the membrane visible. Restarting the demo resets it to the playing state.
+
+The readout panel also shows two permanent scale facts: how much time light takes to cross one pixel, and how long it takes to reach the edge of the screen.
+
+---
+
+## Display layers
+
+All switches live in the lower-left panel.
+
+- **Ecliptic membrane** (on by default): a nearly transparent plane that fogs slightly at grazing angles. It is suppressed inside 0.05 AU so that close-ups are not washed out by a plane spanning ±2400 AU.
+- **Orbits** (on by default): a single layer shared by planets, dwarf planets, major moons and Parker Solar Probe. Lines are sampled from the same Keplerian elements that position the bodies, so a body always sits on its own curve. Hovering names and boldens a line; clicking jumps to the body. The picker handles both tiny circles only a couple of pixels wide and giant arcs whose centres lie far outside the screen.
+- **Labels**: names plus distance or diameter, with rectangle avoidance and distance-based fading. Distant labels dim to about 15% opacity so they do not bury nearby objects.
+- **Moons**: Luna, Io, Europa, Ganymede, Callisto, Titan, Triton and Charon. Moon list distances are measured from the parent planet, not from the Sun.
+- **Starfield**: a spherical shell of stars plus a soft Milky Way band that breathes slightly during large scale changes. The band is what the Milky Way looks like from inside; it fades out as the camera leaves the disk.
+- **Galaxies**: the eight extragalactic members of the Local Group are drawn as disks lying in their real planes, not as balls. Position angle, apparent axis ratio and which side is nearer come from the catalogue, so Andromeda shows its 3 : 1 ellipse with the near side tilted towards the viewer. Spiral arms, dust lanes, the bulge and HII regions are computed per pixel, so they resolve as you approach and compress to a small glowing spot with a core when far away. Below half a pixel a galaxy becomes a labelled dot again. The Milky Way itself only appears once the camera is outside its disk.
+- **True size**: bodies are drawn at their real radii. When they fall below a pixel, markers use a logarithmic size mapping from 1.0 to 3.3 px; Earth, for example, is about 2.2 px with a faint halo.
+
+---
+
+## The scale ladder
+
+The `0` key and the preset buttons move through more than twelve orders of magnitude:
+
+- **Solar Surface** — the photosphere fills half the screen; scale in kilometres.
+- **Inner Solar System** — Mercury through Mars, Luna, and the eccentric orbit of Parker Solar Probe.
+- **Eight Planets** — Neptune at 30 AU, with the major moons and the outer dwarf planets.
+- **Kuiper Belt** — 30–50 AU.
+- **Heliosphere / Voyagers** — the termination shock at 94 AU, heliopause at 120 AU, Voyager 1 at 173.1 AU (about one light-day), Voyager 2 at 144 AU and New Horizons at 64 AU.
+- **Oort Cloud** — 2,000 to 100,000 AU.
+- **Nearby Stars** — Proxima Centauri at 4.25 light-years, Alpha Centauri A/B, Sirius, Vega and others.
+- **Galactic Landmarks** — the Pleiades, Orion Nebula, Deneb and the Galactic Centre at 26,670 light-years.
+- **Local Group** — the Milky Way as a disk with a D25 isophotal diameter of 87,400 light-years (the same measure the other galaxies use), the Large and Small Magellanic Clouds at 160,000 and 200,000 light-years, the Sagittarius and Sculptor dwarfs, and the Andromeda group (M31, M32, M110) at about 2.5 million light-years plus M33. Use the body list or type-to-search (`m31`, `andromeda`, `xiannvzuo`) to fly to one.
+
+### Spacecraft
+
+Three deep-space probes use static sky positions and estimated 2026 distances: Voyager 1, Voyager 2 and New Horizons. Parker Solar Probe is different. Its orbit uses published elements (a = 0.388 AU, e = 0.8814, i = 3.4°, period about 88 days, perihelion 0.046 AU, aphelion 0.73 AU). The phase is anchored to the 30th perihelion on 2026-12-01; the node and argument of perihelion were solved from an observed RA/Dec position and are locked by tests. This is an approximate ephemeris, not a precision Horizons solution.
+
+When any probe is close enough that its long edge exceeds 16 px, its triangular marker is replaced by a schematic line drawing: Voyager gets a parabolic antenna, decagonal bus, boom and science platform; New Horizons gets its large dish and side-mounted RTG; Parker gets its heat shield, bus and small wings. These are screen-oriented illustrations, not rendered 3D models.
+
+---
+
+## How it is built
+
+| File | Responsibility |
+|---|---|
+| `data/world.json` | Single source of truth for bodies, moons, probes, stars, the Milky Way, galaxies, zones and shells |
+| `build.rs` | Gzip-compresses and embeds the JSON at build time, validating its syntax |
+| `src/world.rs` | Runtime decompression, RA/Dec to ecliptic conversion, Kepler solver, distance and light-time formatting |
+| `src/typeahead.rs` | Search catalogue, tiered matching (English / pinyin / initials / Chinese name), session state and the HUD |
+| `src/linalg.rs` | f64 vectors and matrices, `look_at` and perspective projection |
+| `src/camera.rs` | Orbit camera, cursor-anchored zoom, smooth flights, timed camera moves and light-ring fitting |
+| `src/render3d.rs` | wgpu offscreen pipeline for spheres, lines, the ecliptic membrane, the light disk and transparent galaxy disks |
+| `src/draw.rs` | Scene assembly plus overlays: label avoidance, sub-pixel markers, orbit picking, gizmo, scale bar and hit testing |
+| `src/sky.rs` | Background star shell and Milky Way glow |
+| `src/app.rs` | Input handling, floating panels, presets, intro camera move, light demo and type-to-search wiring |
+| `src/main.rs` | eframe entry point, fullscreen window configuration and panic hook |
+
+A few implementation choices are worth calling out:
+
+- **Data first.** Editing `data/world.json` and rebuilding is all that is needed to change the catalogue. The JSON is compressed from about 6 KB to 1.8 KB inside the executable.
+- **Search keys are data.** Every catalogue entry carries `en` (English name) and `py` (pinyin syllables, space separated). Pinyin initials are derived from the syllables at startup, so there is no separate initials field and no pinyin crate. An entry missing these fields still appears in the body list but cannot be found by typing.
+- **Procedural surfaces.** No textures are shipped. Earth's continents and ice, the mottling and polar caps of rocky worlds, and the zonal bands of gas giants are computed in `SPHERE_WGSL` from object-space coordinates.
+- **Procedural galaxies.** Each galaxy is a single quad lying in its disk plane; `GALAXY_WGSL` shades it from disk coordinates, so arms, dust lanes and the bulge keep the correct perspective at any tilt. The orientation is derived in `src/world.rs` from `pa_deg` (position angle), the apparent axis ratio (which gives the inclination of a thin disk) and `near_sign` (which half is closer to us). `shape` selects one of four looks: `spiral`, `magellanic`, `elliptical` or `dwarf`. The `milky_way` entry instead takes the Galactic pole (`pole_ra_h` / `pole_dec_deg`) and a physical `radius_ly`.
+- **Two membrane pipelines.** The ecliptic membrane and the golden light disk use separate wgpu pipelines. Turning off the ecliptic membrane or entering a close-up does not affect the light demo.
+- **Distance formatting.** Units switch at non-overlapping thresholds: kilometres below 0.01 AU, AU from 0.01 to 100 AU, comma-grouped AU from 100 to 10,000 AU, tens of thousands of AU up to one light-year, light-years from 1 to 10,000 light-years, then 万光年 (ten-thousand light-years), which keeps galaxy distances readable (`254 万光年`).
+
+---
+
+## Quality checks and releases
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets
 cargo test
 ```
 
-当前状态：三项全部通过。
+All three pass on the current tree (107 tests). Note that local clippy version matters: a lint added in Rust 1.100 flagged an older `chunks_exact_mut` call that Rust 1.97 accepted, so it is worth checking with a toolchain close to CI before tagging.
 
-## CI / 发布
-
-GitHub Actions（`.github/workflows/ci.yml`）在 push / PR / 打 tag 时自动跑：
-
-1. **质量门槛**：`fmt --check` + `clippy -D warnings` + `test`
-2. **三平台 release 构建**：Windows x64 / Linux x64 / macOS ARM64，构建产物以 artifact 上传
-3. **推送 `v*` 签时**：自动创建 GitHub Release 并挂上三平台二进制
+GitHub Actions (`.github/workflows/ci.yml`) runs **only on `v*` tags** and on manual dispatch; ordinary branch pushes and pull requests do not trigger builds. A tagged run performs the quality gate, builds release binaries for Windows x64, Linux x64 and macOS ARM64, uploads them as artifacts, then creates a GitHub Release and attaches all three binaries. A release is therefore produced by:
 
 ```bash
-git tag v0.3.0 && git push origin v0.3.0   # 触发自动发布
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
-CI 用各平台官方稳定工具链编译（不受本机 `rust-toolchain.toml` 的 windows-gnu 限制）。
+The `v0.1.0` release and its three binaries are already published.
+
+---
+
+## Known limitations and possible next steps
+
+- Positions are Keplerian approximations, not a full ephemeris. Planetary precession and spacecraft trajectory changes are not modelled.
+- Parker Solar Probe's orientation angles were solved from a single observation and are only as good as that observation; replacing them with JPL Horizons osculating elements would require updating the orientation test as well.
+- Sphere surfaces are procedural approximations intended for legibility, not photometric accuracy.
+- There is no persistent text search field yet — the type-to-search HUD is intentionally transient. A search box with clipboard paste could be a future addition.
+- Possible future work includes a high-precision ephemeris via `hifitime`/`anise`, installable packages through `cargo-packager`, and a WebAssembly build using eframe's native WASM support.
+
+The project is a visualisation and exploration tool. It is not an astrodynamics engine, and its distances for interstellar probes are estimates for the 2026 timeframe rather than live telemetry.

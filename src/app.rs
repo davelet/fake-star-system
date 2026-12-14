@@ -11,15 +11,26 @@ use eframe::egui::{self, Color32, Id, Pos2, Rect, Sense};
 use crate::camera::Camera;
 use crate::draw::{self, Scene};
 use crate::linalg::Vec3;
-use crate::world::{C_AU_PER_S, LY_AU, World, fmt_dist, fmt_light};
+use crate::typeahead::{self, Catalog, Jump, TypeSearch};
+use crate::world::{C_AU_PER_S, LY_AU, World, fmt_dist, fmt_light, group_thousands};
 
-const FG: Color32 = Color32::from_rgb(232, 237, 247);
-const SUB: Color32 = Color32::from_rgb(147, 160, 184);
-const WARM: Color32 = Color32::from_rgb(255, 210, 122);
+pub(crate) const FG: Color32 = Color32::from_rgb(232, 237, 247);
+pub(crate) const SUB: Color32 = Color32::from_rgb(147, 160, 184);
+pub(crate) const WARM: Color32 = Color32::from_rgb(255, 210, 122);
 
-/// 列表行：(名称, 距离文本, 配色, 世界坐标)
-type ListItem = (String, String, [u8; 3], Vec3);
+/// 列表行：(名称, 距离文本, 配色, 点击后怎么跳)
+type ListItem = (String, String, [u8; 3], Jump);
 type ListGroup = (&'static str, Vec<ListItem>);
+
+/// 一帧里搜索用到的导航键（从事件流里消费出来的）
+#[derive(Default)]
+struct SearchKeys {
+    up: bool,
+    down: bool,
+    commit: bool,
+    back: bool,
+    cancel: bool,
+}
 
 /// 预设视图：(内部 key, 按钮名, 视野半径 AU)
 ///
@@ -28,11 +39,15 @@ pub const PRESETS: &[(&str, &str, f64)] = &[
     ("sun", "太阳表面", 0.0066),
     ("inner", "内太阳系", 1.6),
     ("planets", "八大行星", 30.5),
+    // 主带：2.06~3.28 AU，留一圈余量（含柯克伍德空隙的可视位置）
+    ("belt", "小行星带", 3.6),
     ("kuiper", "柯伊伯带", 52.0),
     ("helio", "日球层 · 旅行者", 180.0),
     ("oort", "奥尔特云", 100_000.0),
     ("stars", "邻近恒星", 45.0 * LY_AU),
     ("far", "银河系地标", 30_000.0 * LY_AU),
+    // 本星系群：把银河系、大/小麦哲伦云、仙女座与三角座一起框进来
+    ("localgroup", "本星系群", 3.0e6 * LY_AU),
 ];
 
 /// 预设的视野半径；未知 key 返回 None
@@ -68,6 +83,12 @@ pub const INTRO_SECS: f64 = 2.0;
 /// 想更贴脸就调大（0.3 已经贴到表面），想留点上下文就调小（0.08）。
 pub const FOCUS_VIEW_FRAC: f64 = 0.16;
 
+/// 跳转到星系时，盘半径占画面半高的比例（0.45 → 相机停在约 4.8 倍盘半径处）。
+///
+/// 星系是「看结构」而不是「看球」：停得太远旋臂糊成一团光斑，停得太近一头扎进盘里；
+/// 这个距离上旋臂、核球、尘带都看得清。
+pub const FOCUS_GALAXY_FRAC: f64 = 0.45;
+
 /// 没有真实半径的目标（探测器这类点目标）跳到多近：0.05 AU。
 const FOCUS_POINT_DIST: f64 = 0.05;
 
@@ -81,8 +102,18 @@ pub struct SolarApp {
     panel_rects: Vec<Rect>,
     /// 上一帧的可点目标（标签/标记）。立即模式下输入早于绘制，跳转命中要晚一帧。
     hits: Vec<draw::HitTarget>,
+    /// 上一帧的太阳系方位牌（太阳系不在画面里时才有）。点击命中同样晚一帧。
+    sun_hint: Option<draw::SunHint>,
     list_open: bool,
     light_speed: f64,
+    /// 打字搜索的条目表（启动时从 `world` 构建一次）
+    catalog: Catalog,
+    /// 正在进行的那一局打字搜索；`None` = 没在搜
+    search: Option<TypeSearch>,
+    /// 搜索被鼠标打断后，吞掉这次点击（含 release 那一帧）
+    suppress_click: bool,
+    /// 单调时钟（秒）：HUD 闪红与选中环呼吸用
+    clock: f64,
     /// 自测模式：环境变量 `FAKE_SELFTEST=<preset>` 时，按帧序自动点击预设并退出。
     selftest: Option<(String, u32)>,
 }
@@ -112,14 +143,21 @@ impl SolarApp {
         let mut camera = intro_start_camera();
         // 启动运镜：从八大行星全景推近到内太阳系，画面里只做推镜不改朝向
         start_intro(&mut camera);
+        let world = World::new();
+        let catalog = Catalog::build(&world);
         Self {
-            world: World::new(),
+            world,
             camera,
             scene: Scene::default(),
             panel_rects: Vec::new(),
             hits: Vec::new(),
+            sun_hint: None,
             list_open: true,
             light_speed: 1e6,
+            catalog,
+            search: None,
+            suppress_click: false,
+            clock: 0.0,
             selftest: None,
         }
     }
@@ -155,18 +193,196 @@ impl SolarApp {
         }
     }
 
-    /// 聚焦天体：注视点直接落在天体征上，相机距离按它的**真实半径**反推，
-    /// 让天体占画面半高的 `FOCUS_VIEW_FRAC`——跳过去就是一张特写，而不是远远看着一个点。
-    pub fn focus_body(&mut self, pos: Vec3, _rect: Rect, _right_inset: f32) {
-        let r_look = self.look_radius_au(pos);
-        let dist = if r_look > 0.0 {
-            // 13.4 个半径开外：球面明显占屏，又不至于穿进表面
-            (r_look / (FOCUS_VIEW_FRAC * (crate::camera::FOV_Y * 0.5).tan())).max(r_look * 2.2)
+    /// 聚焦天体：注视点直接落在天体位置上，相机距离按它的**真实半径**反推，
+    /// 让天体占画面半高——跳过去就是一张特写，而不是远远看着一个点。
+    /// 半径查不到时（点击轨道线之类只给了位置）退回点源距离。
+    pub fn focus_body(&mut self, pos: Vec3) {
+        let r_au = self.look_radius_au(pos);
+        self.focus_at(pos, r_au);
+    }
+
+    /// 同上，但半径由调用方直接给——搜索里已经有确切半径，不必再按位置反查。
+    pub fn focus_at(&mut self, pos: Vec3, r_au: f64) {
+        self.focus_frac(pos, r_au, FOCUS_VIEW_FRAC);
+    }
+
+    /// 跳转到星系：按盘半径取景，停得比天体近得多（见 [`FOCUS_GALAXY_FRAC`]）。
+    pub fn focus_galaxy(&mut self, pos: Vec3, r_au: f64) {
+        self.focus_frac(pos, r_au, FOCUS_GALAXY_FRAC);
+    }
+
+    /// 让一个半径 `r_au` 的球占画面半高的 `frac`：相机停在它外面足够远，
+    /// 球面明显占屏，又不至于穿进表面。
+    fn focus_frac(&mut self, pos: Vec3, r_au: f64, frac: f64) {
+        let dist = if r_au > 0.0 {
+            (r_au / (frac * (crate::camera::FOV_Y * 0.5).tan())).max(r_au * 2.2)
         } else {
             FOCUS_POINT_DIST
         };
         self.camera
             .fly_to_close(pos, self.camera.yaw, self.camera.pitch, dist);
+    }
+
+    /// 打字搜索命中后的跳转：天体/星系飞到跟前，区域/视角回太阳按视野半径定位。
+    fn apply_jump(&mut self, jump: Jump) {
+        match jump {
+            Jump::Body { pos, r_au } => self.focus_at(pos, r_au),
+            Jump::Galaxy { pos, r_au } => self.focus_galaxy(pos, r_au),
+            Jump::View { r_au } => {
+                let dist = Camera::dist_for_radius(r_au);
+                self.camera
+                    .fly_to(Vec3::ZERO, self.camera.yaw, self.camera.pitch, dist);
+            }
+        }
+    }
+
+    /// 打字搜索：把屏幕上的字母变成一次跳转。
+    ///
+    /// 返回 true 表示这一帧的鼠标点击已被吞掉（搜索被鼠标点掉，release 那一帧也不响应）。
+    fn handle_type_search(&mut self, ui: &egui::Ui) -> bool {
+        // 鼠标一动就放弃搜索，并吞掉这次点击：否则「点空白退出搜索」会顺手把注视点搬走
+        if self.search.is_some() && ui.input(|i| i.pointer.any_pressed()) {
+            self.search = None;
+            self.suppress_click = true;
+            return true;
+        }
+        if self.suppress_click {
+            if ui.input(|i| !i.pointer.any_down()) {
+                self.suppress_click = false;
+            }
+            return true;
+        }
+        // 滚轮 = 主动改视野，同样退出搜索（但这次缩放照常生效，不做吞掉）
+        if self.search.is_some() && ui.input(|i| i.smooth_scroll_delta().y.abs() > 0.0) {
+            self.search = None;
+        }
+
+        let (chars, repeats) = ui.input(|i| {
+            let mut chars: Vec<char> = Vec::new();
+            let mut repeats: Vec<egui::Key> = Vec::new();
+            // Ctrl/Alt/Cmd 组合留给快捷键，不当成搜索输入
+            if !(i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command) {
+                for e in &i.events {
+                    match e {
+                        egui::Event::Text(t) => {
+                            for ch in t.chars() {
+                                let c = ch.to_ascii_lowercase();
+                                // 英文键位打字，或中文输入法直接上屏（按中文名搜）
+                                if c.is_ascii_lowercase() || typeahead::is_han(c) {
+                                    chars.push(c);
+                                }
+                            }
+                        }
+                        egui::Event::Key {
+                            key,
+                            pressed: true,
+                            repeat: true,
+                            ..
+                        } => repeats.push(*key),
+                        _ => {}
+                    }
+                }
+            }
+            (chars, repeats)
+        });
+        // 长按会连发 Text：重复键对应的字符只保留「首次按下」那一帧
+        let chars: Vec<char> = chars
+            .into_iter()
+            .filter(|c| {
+                let name = c.to_ascii_uppercase().to_string();
+                !repeats.iter().any(|k| k.name() == name)
+            })
+            .collect();
+
+        let mut keys = SearchKeys::default();
+        if self.search.is_some() {
+            ui.input_mut(|i| {
+                let none = egui::Modifiers::NONE;
+                // 不能短路：左右也要各自消费掉，否则会漏到画布去平移
+                let up = i.consume_key(none, egui::Key::ArrowUp);
+                let left = i.consume_key(none, egui::Key::ArrowLeft);
+                let down = i.consume_key(none, egui::Key::ArrowDown);
+                let right = i.consume_key(none, egui::Key::ArrowRight);
+                keys.up = up || left;
+                keys.down = down || right;
+                let enter = i.consume_key(none, egui::Key::Enter);
+                let space = i.consume_key(none, egui::Key::Space);
+                keys.commit = enter || space;
+                keys.back = i.consume_key(none, egui::Key::Backspace);
+                keys.cancel = i.consume_key(none, egui::Key::Escape);
+                // 搜索期间画面要保持不动：+ / - / 0 也一并吃掉
+                for k in [
+                    egui::Key::Plus,
+                    egui::Key::Equals,
+                    egui::Key::Minus,
+                    egui::Key::Num0,
+                ] {
+                    let _ = i.consume_key(none, k);
+                }
+            });
+        }
+
+        // 1) 首字符 / 追加字符
+        if let Some(&c) = chars.first() {
+            let Self {
+                catalog,
+                search,
+                clock,
+                ..
+            } = self;
+            match search.as_mut() {
+                None => {
+                    // 将来若加了输入框，有焦点就不该抢字符
+                    if ui.ctx().memory(|m| m.focused().is_none())
+                        && let Some(mut s) = TypeSearch::open(catalog, c)
+                    {
+                        // 中文输入法一次上屏多个字（「火星」是一个 Text 事件），后面的别丢
+                        for extra in chars.iter().skip(1) {
+                            s.push(catalog, *extra, *clock);
+                        }
+                        *search = Some(s);
+                    }
+                }
+                Some(s) => {
+                    for c in &chars {
+                        s.push(catalog, *c, *clock);
+                    }
+                }
+            }
+        }
+
+        // 2) 导航键
+        let mut jump = None;
+        let mut close = false;
+        {
+            let Self {
+                catalog, search, ..
+            } = self;
+            if let Some(s) = search.as_mut() {
+                if keys.cancel {
+                    close = true;
+                } else if keys.commit {
+                    jump = Some(catalog.entry(s.pick()).jump);
+                    close = true;
+                } else if keys.back {
+                    if !s.back(catalog) {
+                        close = true;
+                    }
+                } else if keys.up {
+                    s.step(-1);
+                } else if keys.down {
+                    s.step(1);
+                }
+            }
+        }
+        if close {
+            self.search = None;
+        }
+        if let Some(j) = jump {
+            self.scene.light_follow = false;
+            self.apply_jump(j);
+        }
+        false
     }
 
     /// 天体"看起来有多大"的参考半径（AU）：有真实半径用真实值，
@@ -183,6 +399,40 @@ impl SolarApp {
             return crate::world::STAR_RADIUS_AU;
         }
         0.0
+    }
+
+    /// 太阳（= 太阳系，坐标系原点）的世界坐标。
+    fn sun_pos(&self) -> Vec3 {
+        self.world
+            .bodies
+            .iter()
+            .find(|b| b.id == "sun")
+            .map_or(Vec3::ZERO, |b| b.pos())
+    }
+
+    /// 光标是否落在上一帧的太阳系方位牌上。
+    fn over_sun_hint(&self, p: Pos2) -> bool {
+        self.sun_hint.is_some_and(|h| h.rect.contains(p))
+    }
+
+    /// 点方位牌：绕当前注视点转过去，让太阳系落到牌原先所指方向的 0.6 处——
+    /// 注视对象（屏幕中心）和太阳系同时留在画面里，距离不变。
+    fn turn_to_sun(&mut self, rect: Rect, hint: draw::SunHint) {
+        let aspect = rect.width() as f64 / rect.height().max(1.0) as f64;
+        // 屏幕方向 y 向下，归一化坐标 y 向上
+        let ndc = egui::vec2(hint.dir.x * 0.6, -hint.dir.y * 0.6);
+        if let Some((yaw, pitch)) = self.camera.pose_for_offset(self.sun_pos(), ndc, aspect) {
+            let target = self.camera.target;
+            let dist = self.camera.dist;
+            self.camera.tween_to(target, yaw, pitch, dist, 0.45);
+            self.scene.light_follow = false;
+        }
+    }
+
+    /// 上一帧的太阳系方位牌（测试断言用）。
+    #[cfg(test)]
+    pub fn sun_hint(&self) -> Option<draw::SunHint> {
+        self.sun_hint
     }
 
     /// 立体坐标系点击：把注视点搬到该屏幕位置对应的世界坐标，保留观察角与距离。
@@ -253,6 +503,38 @@ impl SolarApp {
     pub fn panel_rects(&self) -> &[Rect] {
         &self.panel_rects
     }
+
+    /// 搜索是否开着（测试断言用）。
+    #[cfg(test)]
+    pub fn search_open(&self) -> bool {
+        self.search.is_some()
+    }
+
+    /// 当前查询串（测试断言用）。
+    #[cfg(test)]
+    pub fn search_query(&self) -> Option<&str> {
+        self.search.as_ref().map(TypeSearch::query)
+    }
+
+    /// 当前选中的条目名（测试断言用）。
+    #[cfg(test)]
+    pub fn search_pick_name(&self) -> Option<&'static str> {
+        self.search
+            .as_ref()
+            .map(|s| self.catalog.entry(s.pick()).name)
+    }
+
+    /// 当前结果条数（测试断言用）。
+    #[cfg(test)]
+    pub fn search_count(&self) -> usize {
+        self.search.as_ref().map_or(0, TypeSearch::count)
+    }
+
+    /// 当前选中位置（测试断言用）。
+    #[cfg(test)]
+    pub fn search_sel(&self) -> usize {
+        self.search.as_ref().map_or(0, TypeSearch::sel)
+    }
 }
 
 impl eframe::App for SolarApp {
@@ -265,6 +547,11 @@ impl SolarApp {
     /// 每帧逻辑：输入、画布、浮动面板。抽出来便于无头单元测试直接驱动。
     pub fn tick(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
+
+        // ---------- 打字搜索 ----------
+        // 必须抢在一切输入处理之前：导航键在这里被 consume_key 吃掉，
+        // 后面的 key_pressed / 指针判断就读不到它们了。
+        let suppress_click = self.handle_type_search(ui);
 
         // ---------- 输入 ----------
         let (
@@ -305,6 +592,8 @@ impl SolarApp {
                 i.key_pressed(egui::Key::Escape),
             )
         });
+
+        self.clock += f64::from(dt);
 
         // 用户一旦自己动了视角（拖拽/滚轮/方向键），自动跟踪立即退出：
         // 再点一次「自动跟踪」按钮会重新把光圈限制回屏幕内。
@@ -392,7 +681,11 @@ impl SolarApp {
         // （右下角坐标系上方不算：那里交给 gizmo）
         let giz_rect = draw::gizmo(&self.camera, rect).rect;
         let orbit_hover = canvas_hover
-            .filter(|p| !giz_rect.contains(*p) && draw::hit_at(&self.hits, *p).is_none())
+            .filter(|p| {
+                !giz_rect.contains(*p)
+                    && !self.over_sun_hint(*p)
+                    && draw::hit_at(&self.hits, *p).is_none()
+            })
             .and_then(|p| {
                 draw::orbit_at(
                     &self.camera,
@@ -405,10 +698,18 @@ impl SolarApp {
             });
 
         // 立体坐标系：在轴上点一下 = 把注视点搬到那个世界坐标（0.45s 滑过去）
-        if let Some(p) = canvas_hover
+        // suppress_click：这一下是「用来点掉搜索」的，不该顺带跳转
+        if !suppress_click
+            && let Some(p) = canvas_hover
             && ui.input(|i| i.pointer.primary_clicked())
         {
-            let giz = self.gizmo_jump(rect, p);
+            // 点太阳系方位牌 = 绕注视点转向太阳系；这一下不再当成点坐标系 / 轨道
+            let mut turned = false;
+            if let Some(h) = self.sun_hint.filter(|h| h.rect.contains(p)) {
+                self.turn_to_sun(rect, h);
+                turned = true;
+            }
+            let giz = !turned && self.gizmo_jump(rect, p);
             if giz {
                 self.scene.light_follow = false;
             }
@@ -419,21 +720,25 @@ impl SolarApp {
             {
                 let focus = orb.focus;
                 self.scene.light_follow = false;
-                self.focus_body(focus, rect, 0.0);
+                self.focus_body(focus);
             }
         }
 
         // 右键点星体（标签或标记）= 直接跳过去；右键拖拽仍然是平移，egui 自己区分
         if let Some(p) = canvas_hover {
-            if draw::hit_at(&self.hits, p).is_some() || orbit_hover.is_some() {
+            if draw::hit_at(&self.hits, p).is_some()
+                || orbit_hover.is_some()
+                || self.over_sun_hint(p)
+            {
                 // 可跳转的地方给个手型光标
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            if ui.input(|i| i.pointer.secondary_clicked())
-                && let Some(world) = draw::hit_at(&self.hits, p).map(|h| h.world)
+            if !suppress_click
+                && ui.input(|i| i.pointer.secondary_clicked())
+                && let Some(jump) = draw::hit_at(&self.hits, p).map(|h| h.jump)
             {
                 self.scene.light_follow = false;
-                self.focus_body(world, rect, 0.0);
+                self.apply_jump(jump);
             }
         }
 
@@ -447,6 +752,35 @@ impl SolarApp {
             canvas_hover,
             orbit_hover.as_ref(),
         );
+        // 太阳系不在画面里：贴边画方位牌。面板矩形取上一帧的（这一帧的面板还没画），
+        // 叠加坐标系和比例尺，方位牌别压在它们底下
+        let mut obstacles: Vec<Rect> = self.panel_rects.clone();
+        obstacles.push(draw::gizmo_rect(rect));
+        if let Some(controls) = self.panel_rects.get(1) {
+            let bar_y = (controls.min.y - 24.0).max(rect.min.y + 60.0);
+            obstacles.push(Rect::from_min_max(
+                Pos2::new(rect.min.x, bar_y - 12.0),
+                Pos2::new(rect.min.x + 190.0, bar_y + 16.0),
+            ));
+        }
+        self.sun_hint = draw::draw_sun_hint(
+            &painter,
+            &self.camera,
+            rect,
+            self.sun_pos(),
+            &obstacles,
+            canvas_hover,
+        );
+        // 搜索里的选中项：屏幕内画呼吸圈，屏幕外画边缘箭头（跳之前先看得见目标）
+        if let Some(pick) = self.search.as_ref().map(TypeSearch::pick) {
+            typeahead::draw_target(
+                &painter,
+                &self.camera,
+                rect,
+                self.catalog.entry(pick),
+                self.clock,
+            );
+        }
         let _ = ui.interact(rect, ui.scope_id().with("canvas"), Sense::click_and_drag());
 
         // ---------- 浮动面板 ----------
@@ -456,14 +790,19 @@ impl SolarApp {
             scene,
             panel_rects,
             hits: _,
+            sun_hint: _,
             list_open,
             light_speed,
+            catalog,
+            search,
+            suppress_click: _,
+            clock,
             selftest: _,
         } = self;
 
         panel_rects.clear();
         let mut preset_clicked: Option<String> = None;
-        let mut focus_clicked: Option<Vec3> = None;
+        let mut focus_clicked: Option<Jump> = None;
         let mut close_clicked = false;
         let ro = draw::readout(camera, rect);
         let ctx = ui.ctx().clone();
@@ -601,8 +940,13 @@ impl SolarApp {
                             (1.0f64, "1×"),
                             (1e3, "1千×"),
                             (1e6, "100万×"),
+                            // 1亿×：3.17 光年/秒。比邻星 1.3 秒、天狼星 2.7 秒扫过，
+                            // 45 光年的「邻近恒星」视野 14 秒走完——够看清光在走
                             (1e8, "1亿×"),
+                            // 100亿×：317 光年/秒，到银心 2.7 万光年 84 秒
                             (1e10, "100亿×"),
+                            // 1万亿×：3.17 万光年/秒，麦哲伦云 5 秒、仙女座 80 秒
+                            (1e12, "1万亿×"),
                         ] {
                             if ui
                                 .selectable_label(
@@ -647,9 +991,11 @@ impl SolarApp {
                     });
                     ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new("拖拽环绕 · Shift/右键平移 · 滚轮缩放")
-                            .size(11.0)
-                            .color(SUB),
+                        egui::RichText::new(
+                            "拖拽环绕 · Shift/右键平移 · 滚轮缩放 · 直接打字搜索天体",
+                        )
+                        .size(11.0)
+                        .color(SUB),
                     );
                 });
             })
@@ -681,15 +1027,30 @@ impl SolarApp {
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             let mut groups: Vec<ListGroup> = Vec::new();
+                            let km = crate::world::AU_KM;
+                            let body_jump = |pos: Vec3, r_km: f64| Jump::Body {
+                                pos,
+                                r_au: r_km / km,
+                            };
 
                             groups.push((
                                 "太阳与行星",
                                 world
                                     .bodies
                                     .iter()
-                                    .filter(|b| b.cat != crate::world::Cat::Dwarf)
+                                    .filter(|b| {
+                                        matches!(
+                                            b.cat,
+                                            crate::world::Cat::Star | crate::world::Cat::Planet
+                                        )
+                                    })
                                     .map(|b| {
-                                        (b.name.to_string(), fmt_dist(b.dist), b.rgb, b.pos())
+                                        (
+                                            b.name.to_string(),
+                                            fmt_dist(b.dist),
+                                            b.rgb,
+                                            body_jump(b.pos(), b.rkm),
+                                        )
                                     })
                                     .collect(),
                             ));
@@ -700,7 +1061,28 @@ impl SolarApp {
                                     .iter()
                                     .filter(|b| b.cat == crate::world::Cat::Dwarf)
                                     .map(|b| {
-                                        (b.name.to_string(), fmt_dist(b.dist), b.rgb, b.pos())
+                                        (
+                                            b.name.to_string(),
+                                            fmt_dist(b.dist),
+                                            b.rgb,
+                                            body_jump(b.pos(), b.rkm),
+                                        )
+                                    })
+                                    .collect(),
+                            ));
+                            groups.push((
+                                "小行星",
+                                world
+                                    .bodies
+                                    .iter()
+                                    .filter(|b| b.cat == crate::world::Cat::Asteroid)
+                                    .map(|b| {
+                                        (
+                                            b.name.to_string(),
+                                            fmt_dist(b.dist),
+                                            b.rgb,
+                                            body_jump(b.pos(), b.rkm),
+                                        )
                                     })
                                     .collect(),
                             ));
@@ -710,7 +1092,12 @@ impl SolarApp {
                                     .moons
                                     .iter()
                                     .map(|m| {
-                                        (m.name.to_string(), fmt_dist(m.a), m.rgb, m.pos())
+                                        (
+                                            m.name.to_string(),
+                                            fmt_dist(m.a),
+                                            m.rgb,
+                                            body_jump(m.pos(), m.rkm),
+                                        )
                                     })
                                     .collect(),
                             ));
@@ -720,47 +1107,66 @@ impl SolarApp {
                                     .probes
                                     .iter()
                                     .map(|p| {
-                                        (p.name.to_string(), fmt_dist(p.dist), p.rgb, p.pos())
-                                    })
-                                    .collect(),
-                            ));
-                            groups.push((
-                                "邻近恒星",
-                                world
-                                    .stars
-                                    .iter()
-                                    .filter(|s| !s.far)
-                                    .map(|s| {
                                         (
-                                            s.name.to_string(),
-                                            format!("{} 光年", s.d_ly),
-                                            s.rgb,
-                                            s.pos(),
+                                            p.name.to_string(),
+                                            fmt_dist(p.dist),
+                                            p.rgb,
+                                            // 探测器是点目标：跳过去停在固定距离
+                                            Jump::Body {
+                                                pos: p.pos(),
+                                                r_au: 0.0,
+                                            },
                                         )
                                     })
                                     .collect(),
                             ));
-                            groups.push((
-                                "更远的地标",
-                                world
-                                    .stars
-                                    .iter()
-                                    .filter(|s| s.far)
-                                    .map(|s| {
-                                        (
-                                            s.name.to_string(),
-                                            format!("{} 光年", s.d_ly),
-                                            s.rgb,
-                                            s.pos(),
-                                        )
-                                    })
-                                    .collect(),
+                            for (title, far) in [("邻近恒星", false), ("更远的地标", true)] {
+                                groups.push((
+                                    title,
+                                    world
+                                        .stars
+                                        .iter()
+                                        .filter(|s| s.far == far)
+                                        .map(|s| {
+                                            (
+                                                s.name.to_string(),
+                                                fmt_dist(s.dist_au()),
+                                                s.rgb,
+                                                body_jump(s.pos(), crate::world::STAR_RADIUS_AU * km),
+                                            )
+                                        })
+                                        .collect(),
+                                ));
+                            }
+                            // 星系：银河系打头（我们自己那张盘），后面是河外星系
+                            let mut galaxies_group: Vec<ListItem> = Vec::new();
+                            let mw = &world.milky_way;
+                            galaxies_group.push((
+                                mw.name.to_string(),
+                                format!("盘半径 {} 光年", group_thousands(mw.radius_ly().round() as u64)),
+                                mw.rgb,
+                                Jump::Galaxy {
+                                    pos: mw.pos(),
+                                    r_au: mw.radius_au(),
+                                },
                             ));
+                            galaxies_group.extend(world.galaxies.iter().map(|g| {
+                                (
+                                    g.name.to_string(),
+                                    fmt_dist(g.dist_au()),
+                                    g.rgb,
+                                    Jump::Galaxy {
+                                        pos: g.pos(),
+                                        r_au: g.radius_au(),
+                                    },
+                                )
+                            }));
+                            groups.push(("星系", galaxies_group));
 
                             for (title, items) in groups {
                                 ui.add_space(6.0);
                                 ui.label(egui::RichText::new(title).size(11.0).color(SUB));
-                                for (name, dist, rgb_c, pos) in items {
+                                for (name, dist, rgb_c, jump) in items {
                                     let color = Color32::from_rgb(rgb_c[0], rgb_c[1], rgb_c[2]);
                                     ui.horizontal(|ui| {
                                         let (dot, _) =
@@ -771,9 +1177,11 @@ impl SolarApp {
                                                 false,
                                                 egui::RichText::new(name.as_str()).size(12.0),
                                             )
-                                            .on_hover_text(dist.clone());
+                                            .on_hover_text(format!(
+                                                "{name} · {dist}（点击飞过去）"
+                                            ));
                                         if resp.clicked() {
-                                            focus_clicked = Some(pos);
+                                            focus_clicked = Some(jump);
                                         }
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
@@ -807,15 +1215,22 @@ impl SolarApp {
         let layer = egui::LayerId::new(egui::Order::Foreground, Id::unique("scale_bar"));
         draw::draw_scale_bar(&ui.ctx().layer_painter(layer), camera, rect, bar_y);
 
+        // 顶部居中的搜索 HUD：矩形并入面板区，指针落在上面时画布不响应悬停/点击
+        if let Some(s) = search.as_ref() {
+            let r = typeahead::hud(&ctx, catalog, s, *clock);
+            panel_rects.push(r);
+        }
+
         if let Some(key) = preset_clicked {
             self.apply_preset(&key, rect);
         }
-        if let Some(pos) = focus_clicked {
-            let right_inset = (rect.max.x - r.min.x) + 8.0;
-            self.focus_body(pos, rect, right_inset);
+        if let Some(jump) = focus_clicked {
+            self.scene.light_follow = false;
+            self.apply_jump(jump);
         }
-        // 无标题栏全屏：Esc 或「关闭」按钮退出
-        if esc || close_clicked {
+        // 无标题栏全屏：Esc 或「关闭」按钮退出。
+        // 搜索开着时 Esc 已经被 handle_type_search 消费，这里再守一道，免得同帧误关。
+        if (esc || close_clicked) && self.search.is_none() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
@@ -837,13 +1252,14 @@ impl SolarApp {
             ui.ctx().request_repaint();
         }
 
-        if self.scene.light_on || self.camera.flying {
+        // 搜索开着时要每帧重画：选中环在呼吸、拒收时会闪红
+        if self.scene.light_on || self.camera.flying || self.search.is_some() {
             ui.ctx().request_repaint();
         }
     }
 }
 
-fn panel_frame(style: &egui::Style) -> egui::Frame {
+pub(crate) fn panel_frame(style: &egui::Style) -> egui::Frame {
     let mut f = egui::Frame::popup(style);
     f.fill = Color32::from_rgba_unmultiplied(14, 18, 28, 228);
     f.stroke = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 32));

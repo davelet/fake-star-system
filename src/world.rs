@@ -7,7 +7,7 @@
 //! 打包时由 `build.rs` gzip 压缩嵌入二进制，运行时解压解析
 //! （见 [`load_tables`]）——改数据只需要改 JSON 后重新打包。
 
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 use std::sync::LazyLock;
 
 use serde::Deserialize;
@@ -34,6 +34,42 @@ pub enum Cat {
     Star,
     Planet,
     Dwarf,
+    /// 小行星（主带里够大的几颗，有真实轨道要素与半径）
+    Asteroid,
+}
+
+/// 一条行星环带：内/外半径（km）与不透明度（0~1，按真实光学厚度折算）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RingBand {
+    pub r0_km: f64,
+    pub r1_km: f64,
+    pub opacity: f32,
+}
+
+/// 环系：环面由极轴定，环带按真实半径排布。`bands` 与 `pole` 都直接来自 `data/world.json`。
+#[derive(Clone, Copy)]
+pub struct Ring {
+    pub r_in_km: f64,
+    pub r_out_km: f64,
+    pub bands: &'static [RingBand],
+    /// 环面内的两条单位轴（黄道系），`normal()` 是环面法线（= 极轴）
+    axis_a: Vec3,
+    axis_b: Vec3,
+}
+
+impl Ring {
+    /// 环面法线（= 行星北极方向的黄道系单位向量）
+    pub fn normal(&self) -> Vec3 {
+        self.axis_a.cross(self.axis_b).normalized()
+    }
+
+    pub fn axis_a(&self) -> Vec3 {
+        self.axis_a
+    }
+
+    pub fn axis_b(&self) -> Vec3 {
+        self.axis_b
+    }
 }
 
 /// 轨道六根数（J2000 平均要素，度）。缺省整组时退回正圆。
@@ -129,6 +165,10 @@ fn opt_f64(v: Option<f64>, d: f64) -> f64 {
 pub struct Body {
     pub id: &'static str,
     pub name: &'static str,
+    /// 检索用的英文名（小写、空格分词），打字搜索用
+    pub en: &'static str,
+    /// 检索用的拼音音节（小写、空格分词，如 `huo xing`），首字母由它派生
+    pub py: &'static str,
     pub cat: Cat,
     /// 轨道半长轴（AU），太阳为 0
     pub dist: f64,
@@ -147,8 +187,8 @@ pub struct Body {
     pub rot_h: f64,
     /// 轴倾角（deg）
     pub tilt_deg: f64,
-    /// 是否有环
-    pub rings: bool,
+    /// 环系（土星、天王星）；无环为 None
+    pub ring: Option<Ring>,
 }
 
 impl Body {
@@ -161,6 +201,9 @@ impl Body {
 #[allow(dead_code)]
 pub struct Moon {
     pub name: &'static str,
+    pub en: &'static str,
+    /// 检索用的拼音音节（小写、空格分词，如 `huo xing`），首字母由它派生
+    pub py: &'static str,
     pub parent: &'static str,
     /// 半长轴（AU，到母星）
     pub a: f64,
@@ -185,6 +228,9 @@ impl Moon {
 #[derive(Clone, Copy)]
 pub struct Probe {
     pub name: &'static str,
+    pub en: &'static str,
+    /// 检索用的拼音音节（小写、空格分词，如 `huo xing`），首字母由它派生
+    pub py: &'static str,
     pub dist: f64,
     pub rgb: [u8; 3],
     pub pri: i32,
@@ -205,6 +251,9 @@ impl Probe {
 #[derive(Clone, Copy)]
 pub struct Star {
     pub name: &'static str,
+    pub en: &'static str,
+    /// 检索用的拼音音节（小写、空格分词，如 `huo xing`），首字母由它派生
+    pub py: &'static str,
     /// 距离（光年）
     pub d_ly: f64,
     pub rgb: [u8; 3],
@@ -226,9 +275,191 @@ impl Star {
     }
 }
 
+/// 星系盘的外观类型：决定着色器里用哪套程序化图案。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GalaxyShape {
+    /// 旋涡星系：对数旋臂 + 核球（可有棒）
+    Spiral,
+    /// 麦哲伦型不规则星系：偏心的棒 + 零散的亮斑，没有清晰旋臂
+    Magellanic,
+    /// 椭圆星系：平滑的椭圆光晕 + 亮核
+    Elliptical,
+    /// 矮椭球星系：又暗又弥散的一团
+    Dwarf,
+}
+
+impl GalaxyShape {
+    /// 送进 shader 的编号（与 `GALAXY_WGSL` 里的分支一一对应）
+    pub fn id(self) -> f32 {
+        match self {
+            Self::Spiral => 0.0,
+            Self::Magellanic => 1.0,
+            Self::Elliptical => 2.0,
+            Self::Dwarf => 3.0,
+        }
+    }
+}
+
+/// 一个星系（河外星系，或我们自己所在的银河系）。
+///
+/// 尺寸给的是**视直径**（度），真实大小由距离反推，这样「看起来多大」和真实
+/// 尺度自洽。盘面姿态由「长轴位置角 + 长短轴比 + 近侧朝向」反推（见
+/// [`disk_axes`]），绘制时是一张躺在这个平面里的贴片，旋臂/核球/尘埃由
+/// 着色器按盘面坐标现算。
+#[derive(Clone, Copy)]
+pub struct Galaxy {
+    pub name: &'static str,
+    pub en: &'static str,
+    /// 检索用的拼音音节（小写、空格分词）
+    pub py: &'static str,
+    /// 中心距太阳的距离（光年）
+    pub d_ly: f64,
+    /// 形态分类（如 `SB(s)m`）
+    pub kind: &'static str,
+    /// 一句话说明
+    pub note: &'static str,
+    pub rgb: [u8; 3],
+    pub pri: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    /// 盘面长轴半径（AU）
+    radius_au: f64,
+    pub shape: GalaxyShape,
+    /// 棒的半长（以盘半径为单位；0 = 无棒）
+    pub bar: f32,
+    /// 盘面内的长轴单位向量（黄道系）
+    pub axis_a: Vec3,
+    /// 盘面内的短轴单位向量（黄道系）
+    pub axis_b: Vec3,
+    /// 沿短轴的缩放（椭圆星系 = 视短轴/长轴；薄盘 = 1，压扁靠倾角自己完成）
+    pub axis_ratio: f64,
+    /// 程序化图案的随机种子（0~1），同名星系每次启动长得一样
+    pub seed: f32,
+}
+
+impl Galaxy {
+    pub fn pos(&self) -> Vec3 {
+        Vec3::new(self.x, self.y, self.z)
+    }
+    /// 中心距太阳距离（AU）
+    pub fn dist_au(&self) -> f64 {
+        self.d_ly * LY_AU
+    }
+    /// 盘面长轴半径（AU）。
+    ///
+    /// 河外星系由视直径长轴与距离反推：M31 视直径 3.17°、距离 254 万光年 →
+    /// 半径约 7.0 万光年（直径 14 万光年），与文献的 15 万光年一致。
+    pub fn radius_au(&self) -> f64 {
+        self.radius_au
+    }
+    /// 盘面长轴半径（光年）
+    pub fn radius_ly(&self) -> f64 {
+        self.radius_au / LY_AU
+    }
+    /// 盘面法线（黄道系，单位向量）。目前只有测试用来核对盘面姿态。
+    #[cfg(test)]
+    pub fn normal(&self) -> Vec3 {
+        self.axis_a.cross(self.axis_b).normalized()
+    }
+    /// 相机离开这张盘有多远：0 = 还在盘内，1 = 已经完全到了盘外。
+    ///
+    /// 银河系专用：相机在太阳系里时它是 0（银河系只在身后当背景），一旦拉远到
+    /// 盘半径的 0.7 倍以外就开始显形，1.1 倍处完全显示为一张旋涡盘（太阳在 0.61R 处，仍算盘内）。
+    pub fn exit_fade(&self, eye: Vec3) -> f32 {
+        let d = (eye - self.pos()).length() / self.radius_au.max(1e-12);
+        smooth01((d - 0.70) / 0.40)
+    }
+}
+
+fn smooth01(t: f64) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    (t * t * (3.0 - 2.0 * t)) as f32
+}
+
+/// 程序化图案的随机种子：名字的字节和取模，同名星系每次启动长得一样。
+fn name_seed(name: &str) -> f32 {
+    (name.bytes().map(u32::from).sum::<u32>() % 997) as f32 / 997.0
+}
+
+/* ---- 盘面姿态 ---- */
+
+/// 赤道坐标（J2000）下的视线方向与天球切平面：`(k, 北, 东)`，都是单位向量。
+fn sky_basis(ra_h: f64, dec_deg: f64) -> (Vec3, Vec3, Vec3) {
+    let (ra, dec) = (ra_h * 15.0 * PI / 180.0, dec_deg * PI / 180.0);
+    let (sa, ca, sd, cd) = (ra.sin(), ra.cos(), dec.sin(), dec.cos());
+    let k = Vec3::new(cd * ca, cd * sa, sd);
+    let north = Vec3::new(-sd * ca, -sd * sa, cd);
+    let east = Vec3::new(-sa, ca, 0.0);
+    (k, north, east)
+}
+
+/// 赤道直角坐标 → 黄道直角坐标（绕 X 轴转一个黄赤交角；与 [`ra_dec_to_ecl`] 同一个旋转）。
+fn eq_vec_to_ecl(v: Vec3) -> Vec3 {
+    let (s, c) = OBLIQ.sin_cos();
+    Vec3::new(v.x, v.y * c + v.z * s, -v.y * s + v.z * c)
+}
+
+/// 盘星系的姿态 → 盘面内的两条单位轴（黄道系）。
+///
+/// * `pa_deg`：长轴在天球上的位置角（自北向东，度）；
+/// * `ratio`：视短轴 / 视长轴。薄盘的倾角就是 `acos(ratio)`，所以不必另外给；
+/// * `near_sign`：哪半边离我们近（+1 = 位置角 +90° 那侧，−1 = 反一侧）。它决定
+///   盘面朝哪边翻——近侧的盘面压在核球前面，远侧藏在后面。
+///
+/// 返回 `(a, b)`：a 沿长轴、b 沿短轴，都躺在盘面里。从太阳看过去，这张
+/// `±a ±b` 的正方形正好投成观测到的椭圆。
+fn disk_axes(ra_h: f64, dec_deg: f64, pa_deg: f64, ratio: f64, near_sign: f64) -> (Vec3, Vec3) {
+    let (k, north, east) = sky_basis(ra_h, dec_deg);
+    let (sp, cp) = pa_deg.to_radians().sin_cos();
+    // 长轴投影方向；短轴（位置角 +90°）在天球上的方向
+    let m = north * cp + east * sp;
+    let p = north * (-sp) + east * cp;
+    // 盘面法线：与视线夹角 = 倾角，偏向 `p`（或其反向）
+    let incl = ratio.clamp(0.0, 1.0).acos();
+    let (si, ci) = incl.sin_cos();
+    let n = k * ci + p * (near_sign * si);
+    // b：把 `p` 里垂直于法线的分量留下（它仍投影回 +p 方向），近侧朝向因此保持正确
+    let mut b = p - n * p.dot(n);
+    if b.length() < 1e-6 {
+        // 正好侧视（b 的投影长度为 0）：随便取一条盘面内的轴即可
+        b = n.cross(m);
+    }
+    (eq_vec_to_ecl(m), eq_vec_to_ecl(b.normalized()))
+}
+
+/// 已知法线的盘（银河系）：法线 = 银道北极方向，两条轴由一条参考方向张出来。
+fn plane_axes(pole_ra_h: f64, pole_dec_deg: f64, ref_ra_h: f64, ref_dec_deg: f64) -> (Vec3, Vec3) {
+    let (n_eq, _, _) = sky_basis(pole_ra_h, pole_dec_deg);
+    let (k, _, _) = sky_basis(ref_ra_h, ref_dec_deg);
+    let n = eq_vec_to_ecl(n_eq);
+    let k = eq_vec_to_ecl(k);
+    // a：太阳→银心方向落进盘面（就是 Sun–中心连线）
+    let mut a = k - n * k.dot(n);
+    if a.length() < 1e-6 {
+        a = n.cross(Vec3::Z);
+    }
+    let a = a.normalized();
+    (a, n.cross(a).normalized())
+}
+
+/// 正对视线的椭圆（椭圆星系/矮星系没有薄盘可翻）：长轴沿位置角，返回
+/// `(a, b, 沿 b 的缩放)`，缩放 = 视短轴 / 视长轴。
+fn billboard_axes(ra_h: f64, dec_deg: f64, pa_deg: f64, ratio: f64) -> (Vec3, Vec3, f64) {
+    let (_, north, east) = sky_basis(ra_h, dec_deg);
+    let (sp, cp) = pa_deg.to_radians().sin_cos();
+    let a = north * cp + east * sp;
+    let b = north * (-sp) + east * cp;
+    (eq_vec_to_ecl(a), eq_vec_to_ecl(b), ratio.clamp(0.02, 1.0))
+}
+
 #[derive(Clone, Copy)]
 pub struct Zone {
     pub name: &'static str,
+    pub en: &'static str,
+    /// 检索用的拼音音节（小写、空格分词，如 `huo xing`），首字母由它派生
+    pub py: &'static str,
     pub r0: f64,
     pub r1: f64,
     #[allow(dead_code)] // 圈线移除后保留数据（后续膜着色/标签配色用）
@@ -240,6 +471,9 @@ pub struct Zone {
 #[derive(Clone, Copy)]
 pub struct Shell {
     pub name: &'static str,
+    pub en: &'static str,
+    /// 检索用的拼音音节（小写、空格分词，如 `huo xing`），首字母由它派生
+    pub py: &'static str,
     pub r: f64,
     #[allow(dead_code)] // 圈线移除后保留数据
     pub rgb: [u8; 3],
@@ -292,14 +526,39 @@ struct WorldJson {
     moons: Vec<MoonJson>,
     probes: Vec<ProbeJson>,
     stars: Vec<StarJson>,
+    galaxies: Vec<GalaxyJson>,
+    /// 我们自己的星系：单独一条，不在「河外星系」清单里
+    milky_way: GalaxyJson,
     zones: Vec<ZoneJson>,
     shells: Vec<ShellJson>,
+    /// 小行星带的统计背景（可选：缺省则不画背景，只留具名小行星）
+    belt: Option<BeltJson>,
+}
+
+#[derive(Deserialize)]
+struct BeltJson {
+    count: usize,
+    a_min_au: f64,
+    a_max_au: f64,
+    e_mean: f64,
+    e_max: f64,
+    i_mean_deg: f64,
+    i_max_deg: f64,
+    a_peak_au: f64,
+    a_width_au: f64,
+    #[serde(default)]
+    kirkwood: Vec<[f64; 2]>,
 }
 
 #[derive(Deserialize)]
 struct BodyJson {
     id: String,
     name: String,
+    /// 检索别名（可选；缺省时该条目只能靠类别排序被翻到，打字搜不到）
+    #[serde(default)]
+    en: Option<String>,
+    #[serde(default)]
+    py: Option<String>,
     cat: Cat,
     dist_au: f64,
     rkm: f64,
@@ -315,11 +574,24 @@ struct BodyJson {
     rot_h: Option<f64>,
     tilt_deg: Option<f64>,
     rings: Option<bool>,
+    /// 行星极轴（赤道坐标，RA 用**度**，IAU 口径）：环面法线由它定，`rings: true` 时必须成套给
+    pole_ra_deg: Option<f64>,
+    pole_dec_deg: Option<f64>,
+    /// 环系内外缘（km，到行星中心）
+    ring_in_km: Option<f64>,
+    ring_out_km: Option<f64>,
+    /// 环带：[内半径, 外半径, 不透明度]
+    #[serde(default)]
+    ring_bands: Vec<[f64; 3]>,
 }
 
 #[derive(Deserialize)]
 struct MoonJson {
     name: String,
+    #[serde(default)]
+    en: Option<String>,
+    #[serde(default)]
+    py: Option<String>,
     parent: String,
     a_au: f64,
     rkm: f64,
@@ -337,6 +609,10 @@ struct MoonJson {
 #[derive(Deserialize)]
 struct ProbeJson {
     name: String,
+    #[serde(default)]
+    en: Option<String>,
+    #[serde(default)]
+    py: Option<String>,
     /// 静态深空定位（距日 AU + 赤经 h + 赤纬 deg）：与 `a_au` 二选一，必须成套。
     dist_au: Option<f64>,
     ra_h: Option<f64>,
@@ -356,6 +632,10 @@ struct ProbeJson {
 #[derive(Deserialize)]
 struct StarJson {
     name: String,
+    #[serde(default)]
+    en: Option<String>,
+    #[serde(default)]
+    py: Option<String>,
     d_ly: f64,
     ra_h: f64,
     dec_deg: f64,
@@ -365,8 +645,59 @@ struct StarJson {
 }
 
 #[derive(Deserialize)]
+struct GalaxyJson {
+    name: String,
+    #[serde(default)]
+    en: Option<String>,
+    #[serde(default)]
+    py: Option<String>,
+    /// 中心距太阳的距离（光年）
+    d_ly: f64,
+    ra_h: f64,
+    dec_deg: f64,
+    /// 视直径长轴 / 短轴（度）。银河系不给：她在我们脚下，没有"视直径"可言。
+    major_deg: Option<f64>,
+    minor_deg: Option<f64>,
+    /// 银河系专用：盘半径（光年）
+    radius_ly: Option<f64>,
+    /// 银河系专用：银道北极的赤经赤纬（盘面法线）
+    pole_ra_h: Option<f64>,
+    pole_dec_deg: Option<f64>,
+    /// 外观类型（旋臂 / 麦哲伦型 / 椭圆 / 矮星系）
+    #[serde(default = "default_shape")]
+    shape: GalaxyShape,
+    /// 长轴在天球上的位置角（自北向东，度）
+    #[serde(default)]
+    pa_deg: f64,
+    /// 哪半边离我们近：+1 = 位置角 +90° 一侧，−1 = 反一侧
+    #[serde(default = "default_near")]
+    near_sign: f64,
+    /// 棒的半长（盘半径为单位；缺省无棒）
+    #[serde(default)]
+    bar: f64,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    note: String,
+    rgb: Rgb,
+    pri: i32,
+}
+
+fn default_shape() -> GalaxyShape {
+    GalaxyShape::Spiral
+}
+
+fn default_near() -> f64 {
+    1.0
+}
+
+#[derive(Deserialize)]
 struct ZoneJson {
     name: String,
+    #[serde(default)]
+    en: Option<String>,
+    #[serde(default)]
+    py: Option<String>,
     r0_au: f64,
     r1_au: f64,
     rgb: Rgb,
@@ -376,6 +707,10 @@ struct ZoneJson {
 #[derive(Deserialize)]
 struct ShellJson {
     name: String,
+    #[serde(default)]
+    en: Option<String>,
+    #[serde(default)]
+    py: Option<String>,
     r_au: f64,
     rgb: Rgb,
 }
@@ -386,8 +721,14 @@ struct Tables {
     moons: Vec<Moon>,
     probes: Vec<Probe>,
     stars: Vec<Star>,
+    galaxies: Vec<Galaxy>,
+    milky_way: Galaxy,
     zones: Vec<Zone>,
     shells: Vec<Shell>,
+    belt: Vec<BeltPoint>,
+    /// 生成参数留档；只有测试通过 [`belt_params`] 读，bin 构建下不读
+    #[cfg_attr(not(test), allow(dead_code))]
+    belt_params: BeltParams,
 }
 
 static TABLES: LazyLock<Tables> = LazyLock::new(load_tables);
@@ -408,6 +749,250 @@ fn leak(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
 
+/* ============================ 行星环 ============================ */
+
+/// 极轴（赤道坐标 RA/Dec，单位**度**，IAU 行星极轴口径）→ 黄道系单位法线。
+///
+/// 注意与恒星/星系的 `sky_basis(ra_h, …)` 不同：行星极轴的 IAU 值是度，不是小时。
+fn pole_normal(pole_ra_deg: f64, pole_dec_deg: f64) -> Vec3 {
+    let (ra, dec) = (pole_ra_deg.to_radians(), pole_dec_deg.to_radians());
+    let (sa, ca, sd, cd) = (ra.sin(), ra.cos(), dec.sin(), dec.cos());
+    eq_vec_to_ecl(Vec3::new(cd * ca, cd * sa, sd)).normalized()
+}
+
+/// 由 `rings: true` 的那几条数据建环系。缺极轴或内外缘即数据错误，直接 panic
+/// （带天体名），不让环悄悄消失。
+/// 环带必须落在内外缘之间且内外有序——这几条也是 `rings_are_real` 测试的断言点。
+fn build_ring(b: &BodyJson) -> Option<Ring> {
+    if !b.rings.unwrap_or(false) {
+        return None;
+    }
+    let (pr, pd) = match (b.pole_ra_deg, b.pole_dec_deg) {
+        (Some(pr), Some(pd)) => (pr, pd),
+        _ => panic!("{}: rings=true 但缺 pole_ra_deg / pole_dec_deg", b.name),
+    };
+    let r_in = b
+        .ring_in_km
+        .unwrap_or_else(|| panic!("{}: rings=true 但缺 ring_in_km", b.name));
+    let r_out = b
+        .ring_out_km
+        .unwrap_or_else(|| panic!("{}: rings=true 但缺 ring_out_km", b.name));
+    assert!(
+        r_in > 0.0 && r_out > r_in,
+        "{}: 环系内外缘不成立 {r_in}..{r_out} km",
+        b.name
+    );
+
+    let n = pole_normal(pr, pd);
+    // 环面内任意一条正交基：先挑一条与法线不平行参考轴，再叉出来
+    let mut a = n.cross(Vec3::Z);
+    if a.length() < 1e-6 {
+        a = n.cross(Vec3::X);
+    }
+    let a = a.normalized();
+    let axis_b = n.cross(a).normalized();
+
+    let bands: Vec<RingBand> = if b.ring_bands.is_empty() {
+        // 只给内外缘：当作一整条均匀环
+        vec![RingBand {
+            r0_km: r_in,
+            r1_km: r_out,
+            opacity: 0.45,
+        }]
+    } else {
+        b.ring_bands
+            .iter()
+            .map(|&[r0, r1, op]| {
+                assert!(
+                    r0 >= r_in - 1.0 && r1 <= r_out + 1.0 && r1 > r0,
+                    "{}: 环带 {r0}..{r1} km 越出环系 {r_in}..{r_out}",
+                    b.name
+                );
+                RingBand {
+                    r0_km: r0,
+                    r1_km: r1,
+                    opacity: op.clamp(0.0, 1.0) as f32,
+                }
+            })
+            .collect()
+    };
+
+    Some(Ring {
+        r_in_km: r_in,
+        r_out_km: r_out,
+        bands: Box::leak(bands.into_boxed_slice()),
+        axis_a: a,
+        axis_b,
+    })
+}
+
+/* ============================ 小行星带 ============================ */
+
+/// 小行星带的一粒背景：日心黄道坐标（AU）+ 亮度权重（0.4~1）+ 半长轴。
+///
+/// `a_au` 不参与几何（位置已按开普勒椭圆解算），只用来让远处（日距大、受光弱）的
+/// 颗粒略暗一点——太阳辐照按 1/a² 掉，取平方根压平动态范围。
+#[derive(Clone, Copy)]
+pub struct BeltPoint {
+    pub pos: Vec3,
+    pub brightness: f32,
+    pub a_au: f32,
+}
+
+/// 生成参数（全部来自 `data/world.json` 的 `belt` 段）。
+#[derive(Clone, Copy, Debug)]
+pub struct BeltParams {
+    pub count: usize,
+    pub a_min_au: f64,
+    pub a_max_au: f64,
+    pub e_mean: f64,
+    pub e_max: f64,
+    pub i_mean_deg: f64,
+    pub i_max_deg: f64,
+    pub a_peak_au: f64,
+    pub a_width_au: f64,
+    /// 柯克伍德空隙：(中心日距, 半宽)
+    pub kirkwood: &'static [(f64, f64)],
+}
+
+impl BeltParams {
+    /// 径向数密度：高斯峰 × 各条空隙的凹陷。`a` 越靠近共振中心越稀。
+    pub fn density(&self, a: f64) -> f64 {
+        if a < self.a_min_au || a > self.a_max_au {
+            return 0.0;
+        }
+        let z = (a - self.a_peak_au) / self.a_width_au;
+        let mut d = (-0.5 * z * z).exp();
+        for &(center, half) in self.kirkwood {
+            let t = (a - center) / half;
+            d *= 1.0 - 0.92 * (-0.5 * t * t).exp();
+        }
+        d
+    }
+
+    /// 径向累计分布表：**构造一次**，4 万次采样共用（否则每粒都要重算 512 段积分）。
+    fn cdf(&self) -> BeltCdf {
+        const N: usize = 512;
+        let (lo, hi) = (self.a_min_au, self.a_max_au);
+        let step = (hi - lo) / N as f64;
+        let mut cum = vec![0.0f64; N + 1];
+        for i in 0..N {
+            let a0 = lo + step * i as f64;
+            let a1 = a0 + step;
+            cum[i + 1] = cum[i] + 0.5 * (self.density(a0) + self.density(a1)) * step;
+        }
+        BeltCdf { lo, step, cum }
+    }
+}
+
+/// 径向累计分布（反函数采样用）。
+struct BeltCdf {
+    lo: f64,
+    step: f64,
+    cum: Vec<f64>,
+}
+
+impl BeltCdf {
+    /// 反函数采样：给一个 `u ∈ [0,1]`，二分出对应的日距。
+    /// 这样空隙/峰值是真实形状，而不是"拒绝采样"碰运气。
+    fn sample(&self, u: f64) -> f64 {
+        let n = self.cum.len() - 1;
+        let total = self.cum[n];
+        if total <= 0.0 {
+            return self.lo + 0.5 * self.step * n as f64;
+        }
+        let target = u.clamp(0.0, 1.0) * total;
+        let (mut l, mut r) = (0usize, n);
+        while r - l > 1 {
+            let m = (l + r) / 2;
+            if self.cum[m] <= target {
+                l = m;
+            } else {
+                r = m;
+            }
+        }
+        let seg = self.cum[r] - self.cum[l];
+        let frac = if seg > 0.0 {
+            (target - self.cum[l]) / seg
+        } else {
+            0.5
+        };
+        self.lo + self.step * (l as f64 + frac)
+    }
+}
+
+/// 确定性伪随机（xorshift64*）：同一个种子每次启动给出同一片小行星带，
+/// 截图/测试可比对；也不必为了 4 万个点引入 rand 依赖。
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn unit(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn range(&mut self, a: f64, b: f64) -> f64 {
+        a + (b - a) * self.unit()
+    }
+}
+
+/// 按真实分布撒点：日距走累计密度（含柯克伍德空隙），偏心率与倾角走瑞利分布，
+/// 再按开普勒椭圆把 `(a, e, i, ν, ω, Ω)` 变成黄道坐标。
+///
+/// 这是**统计背景**：单颗小行星的相位、升交点都是随机抽样，但径向密度、
+/// 空隙位置、e/i 的量级都取自观测（主带 e 中位数 0.14，i 中位数 ~9.5°）。
+fn build_belt(p: &BeltParams) -> Vec<BeltPoint> {
+    let mut rng = Rng::new(0x4D45_5445_4F52_2026);
+    let cdf = p.cdf();
+    let mut out = Vec::with_capacity(p.count);
+    let e_scale = p.e_mean.max(1e-6);
+    let i_scale = p.i_mean_deg.to_radians().max(1e-6);
+    for _ in 0..p.count {
+        let a = cdf.sample(rng.unit());
+        // 瑞利分布：e = sigma*sqrt(-2 ln u)，截到 e_max
+        let e = (e_scale * (-2.0 * rng.unit().max(1e-12).ln()).sqrt()).min(p.e_max);
+        let i =
+            (i_scale * (-2.0 * rng.unit().max(1e-12).ln()).sqrt()).min(p.i_max_deg.to_radians());
+        let node = rng.range(0.0, TAU);
+        let argp = rng.range(0.0, TAU);
+        let nu = rng.range(0.0, TAU);
+        // 轨道平面内的位置（近点角 ν）
+        let r = a * (1.0 - e * e) / (1.0 + e * nu.cos());
+        let (u, v) = (r * nu.cos(), r * nu.sin());
+        // 近点幅角 → 升交点 → 倾角 的三次旋转（`sin_cos()` 返回的是 (sin, cos)）
+        let (sw, cw) = argp.sin_cos();
+        let (sn, cn) = node.sin_cos();
+        let (si, ci) = i.sin_cos();
+        let (xp, yp) = (u * cw - v * sw, u * sw + v * cw);
+        let pos = Vec3::new(xp * cn - yp * ci * sn, xp * sn + yp * ci * cn, yp * si);
+        // 亮度：小行星反照率差异很大，按 0.4~1.0 抖动，让带子有颗粒感
+        out.push(BeltPoint {
+            pos,
+            brightness: rng.range(0.4, 1.0) as f32,
+            a_au: a as f32,
+        });
+    }
+    out
+}
+
+/// 小行星带的生成参数（测试断言用）。
+#[cfg(test)]
+pub fn belt_params() -> BeltParams {
+    TABLES.belt_params
+}
+
 fn body_elements(b: &BodyJson) -> Option<Elements> {
     // 太阳无轨道；a_au 缺省或为 0 时视为无要素（退回正圆摆放）
     let a = b.a_au.unwrap_or(b.dist_au);
@@ -422,6 +1007,73 @@ fn body_elements(b: &BodyJson) -> Option<Elements> {
         argp_deg: opt_f64(b.argp_deg, 0.0),
         m0_deg: opt_f64(b.m0_deg, b.lon_deg),
     })
+}
+
+/// 一条星系数据 → 运行时结构：位置、半径、盘面姿态都在这里定下来。
+fn build_galaxy(g: GalaxyJson) -> Galaxy {
+    let dist_au = g.d_ly * LY_AU;
+    let (x, y, z) = dir_to_ecl_pos(g.ra_h, g.dec_deg, dist_au);
+    let (radius_au, axis_a, axis_b, axis_ratio);
+    if let (Some(pr), Some(pd)) = (g.pole_ra_h, g.pole_dec_deg) {
+        // 银河系：盘面由银道北极定，太阳就在盘内
+        radius_au = g.radius_ly.unwrap_or(43_700.0) * LY_AU;
+        let (a, b) = plane_axes(pr, pd, g.ra_h, g.dec_deg);
+        axis_a = a;
+        axis_b = b;
+        axis_ratio = 1.0;
+    } else {
+        let major = g
+            .major_deg
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0);
+        let minor = g
+            .minor_deg
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(major);
+        radius_au = dist_au * (major.to_radians() * 0.5).tan();
+        let ratio = (minor / major).clamp(0.02, 1.0);
+        match g.shape {
+            // 薄盘：压扁靠倾角自己完成，贴片在盘面里是正方形
+            GalaxyShape::Spiral | GalaxyShape::Magellanic => {
+                let (a, b) = disk_axes(g.ra_h, g.dec_deg, g.pa_deg, ratio, g.near_sign);
+                axis_a = a;
+                axis_b = b;
+                axis_ratio = 1.0;
+            }
+            // 椭圆/矮星系：没有可翻的薄盘，直接摆一个对应轴比的椭圆
+            GalaxyShape::Elliptical | GalaxyShape::Dwarf => {
+                let (a, b, q) = billboard_axes(g.ra_h, g.dec_deg, g.pa_deg, ratio);
+                axis_a = a;
+                axis_b = b;
+                axis_ratio = q;
+            }
+        }
+    }
+    let seed = name_seed(&g.name);
+    Galaxy {
+        name: leak(g.name),
+        en: leak(g.en.unwrap_or_default()),
+        py: leak(g.py.unwrap_or_default()),
+        d_ly: g.d_ly,
+        kind: leak(g.kind),
+        note: leak(g.note),
+        rgb: g.rgb,
+        pri: g.pri,
+        x,
+        y,
+        z,
+        radius_au,
+        shape: g.shape,
+        bar: if g.bar.is_finite() {
+            g.bar.clamp(0.0, 0.8) as f32
+        } else {
+            0.0
+        },
+        axis_a,
+        axis_b,
+        axis_ratio,
+        seed,
+    }
 }
 
 /// 解压内嵌数据并构建天体表。打包期已校验 JSON 语法，
@@ -442,6 +1094,7 @@ fn load_tables() -> Tables {
         .into_iter()
         .map(|b| {
             let elem = body_elements(&b);
+            let ring = build_ring(&b);
             let pos = elem.map(|e| e.position_at(days)).unwrap_or_else(|| {
                 let l = b.lon_deg.to_radians();
                 Vec3::new(b.dist_au * l.cos(), -b.dist_au * l.sin(), 0.0)
@@ -449,6 +1102,8 @@ fn load_tables() -> Tables {
             Body {
                 id: leak(b.id),
                 name: leak(b.name),
+                en: leak(b.en.unwrap_or_default()),
+                py: leak(b.py.unwrap_or_default()),
                 cat: b.cat,
                 dist: b.dist_au,
                 rkm: b.rkm,
@@ -461,7 +1116,7 @@ fn load_tables() -> Tables {
                 elem,
                 rot_h: opt_f64(b.rot_h, 0.0),
                 tilt_deg: opt_f64(b.tilt_deg, 0.0),
-                rings: b.rings.unwrap_or(false),
+                ring,
             }
         })
         .collect();
@@ -499,6 +1154,8 @@ fn load_tables() -> Tables {
             let period_d = opt_f64(m.period_d, 0.0);
             Moon {
                 name: leak(m.name),
+                en: leak(m.en.unwrap_or_default()),
+                py: leak(m.py.unwrap_or_default()),
                 parent: leak(m.parent),
                 a,
                 rkm: m.rkm,
@@ -548,6 +1205,8 @@ fn load_tables() -> Tables {
             };
             Probe {
                 name: leak(p.name),
+                en: leak(p.en.unwrap_or_default()),
+                py: leak(p.py.unwrap_or_default()),
                 dist,
                 rgb: p.rgb,
                 pri: p.pri,
@@ -569,6 +1228,8 @@ fn load_tables() -> Tables {
             let (_, lat) = ra_dec_to_ecl(s.ra_h, s.dec_deg);
             Star {
                 name: leak(s.name),
+                en: leak(s.en.unwrap_or_default()),
+                py: leak(s.py.unwrap_or_default()),
                 d_ly: s.d_ly,
                 rgb: s.rgb,
                 pri: s.pri,
@@ -581,11 +1242,16 @@ fn load_tables() -> Tables {
         })
         .collect();
 
+    let galaxies: Vec<Galaxy> = raw.galaxies.into_iter().map(build_galaxy).collect();
+    let milky_way = build_galaxy(raw.milky_way);
+
     let zones = raw
         .zones
         .into_iter()
         .map(|z| Zone {
             name: leak(z.name),
+            en: leak(z.en.unwrap_or_default()),
+            py: leak(z.py.unwrap_or_default()),
             r0: z.r0_au,
             r1: z.r1_au,
             rgb: z.rgb,
@@ -598,18 +1264,65 @@ fn load_tables() -> Tables {
         .into_iter()
         .map(|s| Shell {
             name: leak(s.name),
+            en: leak(s.en.unwrap_or_default()),
+            py: leak(s.py.unwrap_or_default()),
             r: s.r_au,
             rgb: s.rgb,
         })
         .collect();
+
+    // 小行星带背景：参数缺失时留空（只画具名小行星）
+    let belt_params = match &raw.belt {
+        Some(b) => {
+            assert!(
+                b.a_max_au > b.a_min_au && b.count > 0,
+                "belt: 日距范围或点数不成立"
+            );
+            BeltParams {
+                count: b.count,
+                a_min_au: b.a_min_au,
+                a_max_au: b.a_max_au,
+                e_mean: b.e_mean,
+                e_max: b.e_max,
+                i_mean_deg: b.i_mean_deg,
+                i_max_deg: b.i_max_deg,
+                a_peak_au: b.a_peak_au,
+                a_width_au: b.a_width_au,
+                kirkwood: Box::leak(
+                    b.kirkwood
+                        .iter()
+                        .map(|&[c, w]| (c, w))
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice(),
+                ),
+            }
+        }
+        None => BeltParams {
+            count: 0,
+            a_min_au: 2.06,
+            a_max_au: 3.28,
+            e_mean: 0.14,
+            e_max: 0.35,
+            i_mean_deg: 9.5,
+            i_max_deg: 30.0,
+            a_peak_au: 2.75,
+            a_width_au: 0.42,
+            kirkwood: &[],
+        },
+    };
+    let belt = build_belt(&belt_params);
 
     Tables {
         bodies,
         moons,
         probes,
         stars,
+        galaxies,
+        milky_way,
         zones,
         shells,
+        belt,
+        belt_params,
     }
 }
 
@@ -618,6 +1331,12 @@ pub struct World {
     pub moons: Vec<Moon>,
     pub probes: Vec<Probe>,
     pub stars: Vec<Star>,
+    /// 河外星系（本星系群），尺度在十万到百万光年量级
+    pub galaxies: Vec<Galaxy>,
+    /// 银河系：中心在银心（距太阳 26,670 光年），太阳在盘内
+    pub milky_way: Galaxy,
+    /// 小行星带的统计背景（4 万粒），只有位置与亮度——不参与命中与读数
+    pub belt: Vec<BeltPoint>,
 }
 
 impl World {
@@ -628,6 +1347,9 @@ impl World {
             moons: t.moons.clone(),
             probes: t.probes.clone(),
             stars: t.stars.clone(),
+            galaxies: t.galaxies.clone(),
+            milky_way: t.milky_way,
+            belt: t.belt.clone(),
         }
     }
 
@@ -668,6 +1390,8 @@ pub enum DistUnit {
     WanAu,
     /// 光年
     Ly,
+    /// 万光年（星系尺度）
+    WanLy,
 }
 
 /// 格式化后的距离：文本 + 单位
@@ -677,8 +1401,9 @@ pub struct Dist {
 }
 
 impl Dist {
+    /// 是否已经是「光年」量纲（含万光年写法）。调用方据此决定要不要再补换算。
     pub fn is_ly(&self) -> bool {
-        self.unit == DistUnit::Ly
+        matches!(self.unit, DistUnit::Ly | DistUnit::WanLy)
     }
 }
 
@@ -687,11 +1412,12 @@ fn round_to(v: f64, decimals: i32) -> f64 {
     (v * f).round() / f
 }
 
-/// 距离分级：km → AU → 万 AU → 光年。
+/// 距离分级：km → AU → 万 AU → 光年 → 万光年。
 ///
 /// 每一级的阈值刻意连续且互不重叠，保证每档都能真的走到：
 /// `<0.01 AU` 用 km；`0.01–100 AU` 用 AU（1~2 位小数）；`100–1e4 AU` 用带千分位的 AU；
-/// `1e4 AU – 1 光年` 用万 AU；`≥1 光年` 用光年。
+/// `1e4 AU – 1 光年` 用万 AU；`1–1e4 光年` 用光年；`≥1e4 光年` 用万光年
+/// （星系动辄百万光年，写成「254 万光年」比「2,540,000 光年」好读）。
 pub fn dist(au: f64) -> Dist {
     if !au.is_finite() || au < 0.0 {
         return Dist {
@@ -706,6 +1432,12 @@ pub fn dist(au: f64) -> Dist {
         };
     }
     let ly = au / LY_AU;
+    if ly >= 1e4 {
+        return Dist {
+            text: format!("{} 万光年", round_to(ly / 1e4, 1)),
+            unit: DistUnit::WanLy,
+        };
+    }
     if ly >= 1.0 {
         let d = if ly >= 100.0 {
             round_to(ly, 0)
@@ -835,6 +1567,11 @@ mod tests {
         assert_eq!(fmt_dist(LY_AU), "1 光年");
         assert_eq!(fmt_dist(LY_AU * 4.2465), "4.25 光年");
         assert_eq!(dist(LY_AU).unit, DistUnit::Ly);
+        // 星系尺度：改成「万光年」写法
+        assert_eq!(fmt_dist(LY_AU * 26670.0), "2.7 万光年");
+        assert_eq!(dist(LY_AU * 26670.0).unit, DistUnit::WanLy);
+        assert_eq!(fmt_dist(LY_AU * 2_540_000.0), "254 万光年");
+        assert!(dist(LY_AU * 2_540_000.0).is_ly());
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
             assert_eq!(fmt_dist(bad), "—", "fmt_dist({bad})");
         }
@@ -851,6 +1588,53 @@ mod tests {
         let p = w.stars.iter().find(|s| s.name == "比邻星").unwrap();
         let d = p.pos().length();
         assert!((d / LY_AU - 4.2465).abs() < 1e-6);
+    }
+
+    #[test]
+    fn polaris_and_big_dipper_are_in_star_table() {
+        let w = World::new();
+        // 北斗七星都在 125 光年以内，属于「邻近恒星」
+        for name in ["天枢", "天璇", "天玑", "天权", "玉衡", "开阳", "瑶光"] {
+            let s = w
+                .stars
+                .iter()
+                .find(|s| s.name == name)
+                .expect("缺少北斗七星");
+            assert!(!s.far, "「{name}」距离在近处，不应标为远景天体");
+        }
+        for name in [
+            "北极星",
+            "天枢",
+            "天璇",
+            "天玑",
+            "天权",
+            "玉衡",
+            "开阳",
+            "瑶光",
+        ] {
+            let s = w
+                .stars
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("恒星表中缺少「{name}」"));
+            assert!(!s.en.is_empty(), "「{name}」缺少英文检索别名");
+            assert!(!s.py.is_empty(), "「{name}」缺少拼音检索别名");
+            assert!(s.pos().length() > 0.0, "「{name}」位置无效");
+        }
+
+        let polaris = w.stars.iter().find(|s| s.name == "北极星").unwrap();
+        assert!((polaris.d_ly - 446.5).abs() < 1e-6);
+        // 446 光年，与昴星团（444 光年）同档：归入「更远的地标」
+        assert!(polaris.far, "北极星应标为远景天体");
+        // 北天极附近：黄纬也远高于银盘/黄道面，方向不能掉到南天。
+        assert!(
+            polaris.lat_deg > 60.0,
+            "北极星黄纬异常: {}",
+            polaris.lat_deg
+        );
+
+        let dubhe = w.stars.iter().find(|s| s.name == "天枢").unwrap();
+        assert!((dubhe.d_ly - 124.0).abs() < 1e-6);
     }
 
     #[test]
@@ -907,11 +1691,11 @@ mod tests {
     #[test]
     fn world_tables_from_external_json() {
         let w = World::new();
-        assert_eq!(w.bodies.len(), 12);
+        assert_eq!(w.bodies.len(), 15);
         assert_eq!(w.moons.len(), 8);
         assert_eq!(w.probes.len(), 4);
-        assert_eq!(w.stars.len(), 19);
-        assert_eq!(zones().len(), 2);
+        assert_eq!(w.stars.len(), 27);
+        assert_eq!(zones().len(), 3);
         assert_eq!(shells().len(), 2);
 
         let earth = w.body("earth");
@@ -920,7 +1704,7 @@ mod tests {
         assert!((earth.tilt_deg - 23.44).abs() < 1e-6);
 
         let saturn = w.body("saturn");
-        assert!(saturn.rings);
+        assert!(saturn.ring.is_some());
 
         let moon = w.moons.iter().find(|m| m.name == "月球").unwrap();
         assert_eq!(moon.parent, "earth");
@@ -1018,5 +1802,162 @@ mod tests {
         let p = w.stars.iter().find(|s| s.name == "比邻星").unwrap();
         assert!(p.z.abs() > 0.0, "比邻星应在黄道面外");
         assert!(p.lat_deg.abs() > 10.0);
+    }
+
+    /// 本星系群：收录条目的坐标、由视直径反推的半径都要对得上公开值。
+    #[test]
+    fn galaxies_are_real_world_objects() {
+        let w = World::new();
+        assert_eq!(w.galaxies.len(), 8, "本星系群应收录 8 个河外成员");
+
+        // 距离自洽：|pos| == d_ly * LY_AU
+        for g in &w.galaxies {
+            let r = g.pos().length() / LY_AU;
+            assert!(
+                (r - g.d_ly).abs() < g.d_ly * 1e-9,
+                "{} 位置半径 {r} 与距离 {} 不一致",
+                g.name,
+                g.d_ly
+            );
+        }
+
+        let m31 = w.galaxies.iter().find(|g| g.name == "仙女座星系").unwrap();
+        assert!((m31.d_ly - 2_540_000.0).abs() < 1.0);
+        // 视直径 3.17° @ 254 万光年 → 半径约 7.0 万光年（直径 14 万光年，文献 ~15 万）
+        let radius_ly = m31.radius_au() / LY_AU;
+        assert!(
+            (radius_ly - 70_000.0).abs() < 5_000.0,
+            "M31 半径应≈7 万光年，实得 {radius_ly}"
+        );
+
+        let lmc = w.galaxies.iter().find(|g| g.name == "大麦哲伦云").unwrap();
+        assert!((lmc.d_ly - 160_000.0).abs() < 1.0);
+        // 大麦哲伦云在天球南侧（赤纬 −70°），必须确实落在黄道面下方
+        assert!(lmc.z < 0.0, "LMC 在黄道面南侧，z={}", lmc.z);
+
+        // 最近的伴星系最近、仙女座那一片在百万光年量级
+        let mut sorted: Vec<f64> = w.galaxies.iter().map(|g| g.d_ly).collect();
+        sorted.sort_by(f64::total_cmp);
+        assert!(sorted[0] < 1e5);
+        assert!(sorted[sorted.len() - 1] > 2.5e6);
+    }
+
+    /// 向量旋转与方向公式是同一个旋转（盘面姿态全靠它把赤道系换到黄道系）。
+    #[test]
+    fn vector_rotation_matches_direction_formula() {
+        for (ra_h, dec) in [(0.0, 0.0), (5.39, -69.76), (17.76, -29.0), (2.53, 89.26)] {
+            let (k, _, _) = sky_basis(ra_h, dec);
+            let v = eq_vec_to_ecl(k);
+            let p = dir_to_ecl_pos(ra_h, dec, 1.0);
+            let d = (Vec3::new(p.0, p.1, p.2) - v).length();
+            assert!(d < 1e-12, "RA {ra_h}h Dec {dec}°: 差 {d}");
+        }
+    }
+
+    /// 盘面姿态：从太阳看过去，贴片的投影必须就是观测到的那个椭圆
+    /// （长轴位置角、短/长轴比）。
+    #[test]
+    fn galaxy_disks_project_to_the_observed_ellipses() {
+        let w = World::new();
+        let eps = OBLIQ;
+        // 黄道 → 赤道（`eq_vec_to_ecl` 的逆）
+        let to_eq = |v: Vec3| {
+            let (s, c) = eps.sin_cos();
+            Vec3::new(v.x, v.y * c - v.z * s, v.y * s + v.z * c)
+        };
+        for g in &w.galaxies {
+            assert!(
+                (g.axis_a.length() - 1.0).abs() < 1e-9 && (g.axis_b.length() - 1.0).abs() < 1e-9,
+                "{} 的盘面轴应为单位向量",
+                g.name
+            );
+            assert!(
+                g.axis_a.dot(g.axis_b).abs() < 1e-9,
+                "{} 盘面两轴应正交",
+                g.name
+            );
+            assert!(g.axis_ratio > 0.0 && g.axis_ratio <= 1.0, "{}", g.name);
+        }
+
+        // 长轴位置角与视轴比：M31 是 PA 38° / 1.0:3.17，M33 是 PA 23° / 0.7:1.18
+        let m31 = w.galaxies.iter().find(|g| g.name == "仙女座星系").unwrap();
+        let m33 = w.galaxies.iter().find(|g| g.name == "三角座星系").unwrap();
+        for (g, want_pa, want_ratio) in [(m31, 38.0_f64, 1.0 / 3.17), (m33, 23.0, 0.7 / 1.18)] {
+            let k = to_eq(g.pos()).normalized(); // 视线
+            let north = (Vec3::Z - k * k.z).normalized();
+            let east = north.cross(k);
+            let pa = |v: Vec3| {
+                let e = to_eq(v);
+                let p = e - k * e.dot(k);
+                p.dot(east)
+                    .atan2(p.dot(north))
+                    .to_degrees()
+                    .rem_euclid(180.0)
+            };
+            assert!(
+                (pa(g.axis_a) - want_pa).abs() < 0.01,
+                "{} 长轴位置角",
+                g.name
+            );
+            assert!(
+                ((pa(g.axis_b) - want_pa - 90.0).rem_euclid(180.0)).abs() < 0.01,
+                "{} 短轴应垂直于长轴",
+                g.name
+            );
+            let proj = |v: Vec3| {
+                let e = to_eq(v);
+                (e - k * e.dot(k)).length()
+            };
+            let ratio = proj(g.axis_b) * g.axis_ratio / proj(g.axis_a);
+            assert!(
+                (ratio - want_ratio).abs() < 1e-6,
+                "{} 视轴比 {ratio} 应为 {want_ratio}",
+                g.name
+            );
+        }
+    }
+
+    /// 银河系：盘心在银心、太阳躺在盘面里、法线是银道北极；离开盘面才显形。
+    #[test]
+    fn milky_way_disk_contains_the_sun() {
+        let w = World::new();
+        let mw = &w.milky_way;
+        assert_eq!(mw.name, "银河系");
+        assert_eq!(mw.shape, GalaxyShape::Spiral);
+        // 与恒星表里的「银河系中心」是同一个点
+        let gc = w.stars.iter().find(|s| s.name == "银河系中心").unwrap();
+        assert!((mw.pos() - gc.pos()).length() / gc.pos().length() < 1e-9);
+        assert!((mw.radius_ly() - 43_700.0).abs() < 1.0);
+        // 口径与其他星系一致（都是 D25 等光直径）：银河系比仙女座小、比三角座大
+        let radius = |name: &str| {
+            w.galaxies
+                .iter()
+                .find(|g| g.name == name)
+                .unwrap()
+                .radius_ly()
+        };
+        assert!(mw.radius_ly() < radius("仙女座星系"));
+        assert!(mw.radius_ly() > radius("三角座星系"));
+        // 太阳在盘内（0.61R）：在太阳系里看，银河系只是背景星带，不画贴片
+        assert_eq!(mw.exit_fade(Vec3::ZERO), 0.0);
+        // 银心几乎正好落在盘面上：它到盘面的距离远小于盘半径（不到 1%）
+        let n = mw.normal();
+        let off = mw.pos().dot(n).abs() / mw.radius_au();
+        assert!(off < 0.01, "银心偏离盘面 {off} 个盘半径");
+        // 银道北极在黄纬 +29.8°
+        let lat = n.z.asin().to_degrees();
+        assert!((lat - 29.8).abs() < 0.3, "银道北极黄纬 {lat}");
+
+        assert_eq!(mw.exit_fade(Vec3::ZERO), 0.0, "在太阳系里银河系只是背景");
+        let half = mw.exit_fade(mw.pos() + mw.axis_b * (mw.radius_au() * 0.90));
+        assert!(
+            (half - 0.5).abs() < 1e-6,
+            "0.90 倍盘半径处应淡入一半: {half}"
+        );
+        assert_eq!(
+            mw.exit_fade(mw.pos() + mw.axis_a * (mw.radius_au() * 2.0)),
+            1.0,
+            "出了盘就是完整的一张旋涡盘"
+        );
     }
 }

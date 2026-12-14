@@ -1,6 +1,7 @@
 //! 轨道相机：绕注视点旋转（yaw/pitch）、推拉、平移、平滑飞行。
 //!
-//! 坐标系：日心黄道，Z 轴指向黄道北。俯仰 ±89.9°（顶视 = 90°，不越过极点翻转）。
+//! 坐标系：日心黄道，Z 轴指向黄道北。俯仰可以一直转下去：越过 ±90° 的极点时
+//! 折到对面继续（见 [`wrap_over_pole`]），画面连续、不会"转到头卡住"。
 
 use std::f64::consts::{PI, TAU};
 
@@ -9,16 +10,43 @@ use eframe::egui;
 use crate::linalg::{Mat4, Vec3};
 
 pub const FOV_Y: f64 = 50.0_f64.to_radians();
-/// 距离上下界（AU）：太阳表面 ~ 银河系地标
+/// 距离上下界（AU）：太阳表面 ~ 本星系群
 ///
 /// `DIST_MIN` 是**滚轮缩放**的下限（0.001 AU ≈ 15 万 km，还在所有行星外面）；
 /// `DIST_NEAR_MIN` 是**特写跳转**的绝对下限，只用来防 0——小卫星半径只有十几公里，
 /// 想贴脸就必须允许比滚轮更深。
 pub const DIST_MIN: f64 = 0.001;
 pub const DIST_NEAR_MIN: f64 = 1e-7;
-pub const DIST_MAX: f64 = 3e5 * crate::world::LY_AU;
-/// 俯仰限位（±89.9°）
+/// 上限 800 万光年（约 2.45 Mpc）：最远的 M33 在 273 万光年，「本星系群」预设
+/// 要能把银河系—仙女座—三角座一起框进一屏（该预设需要约 760 万光年的视距）。
+pub const DIST_MAX: f64 = 8.0e6 * crate::world::LY_AU;
+/// 程序化飞行/运镜落点的俯仰限位（±89.9°）。手动拖拽不受它限制，见 [`wrap_over_pole`]。
 pub const PITCH_LIMIT: f64 = 89.9_f64.to_radians();
+
+/// 俯仰越过极点后折返：`pitch > 90°` 等价于「绕到另一侧、从 90° 往回看」。
+///
+/// 相机位置只由 `(yaw, pitch)` 决定，而
+/// `eye(yaw + 180°, 180° − pitch) == eye(yaw, pitch)`——同一个机位、同一个朝向，
+/// 所以这样改写位姿后画面一格都不跳，但拖拽可以继续往下走，不会在极点卡死。
+/// `|pitch|` 压到 90° 以内一点点，避免视线正好落在 Z 轴上（那时上方向退化）。
+pub fn wrap_over_pole(yaw: f64, pitch: f64) -> (f64, f64) {
+    const HALF: f64 = PI / 2.0;
+    const EPS: f64 = 1e-6;
+    // 先把 pitch 归到 [0°, 360°)：拖了很多圈也只是绕同一个圆
+    let mut pitch = pitch.rem_euclid(TAU);
+    let mut yaw = yaw;
+    if pitch > 1.5 * PI {
+        // (270°, 360°) = (−90°, 0°)：还没过南极，原样
+        pitch -= TAU;
+    } else if pitch > HALF {
+        // 过了极点：折到对面
+        pitch = PI - pitch;
+        yaw += PI;
+    }
+    pitch = pitch.clamp(-HALF + EPS, HALF - EPS);
+    yaw %= TAU;
+    (yaw, pitch)
+}
 
 /// 定时运镜的起止位姿与进度（[`Camera::tween_to`] 用）。
 ///
@@ -164,6 +192,92 @@ impl Camera {
         Some(egui::pos2(sx as f32, sy as f32))
     }
 
+    /// 世界点相对视线的方位：屏幕空间向量（x 向右、y 向下），长度是该点偏离视轴
+    /// 角度的正弦；第二项表示它在相机背后。
+    ///
+    /// 不做透视除法，所以点在相机背后时方向依然正确——透视投影会把背后的点翻到
+    /// 镜像位置。屏幕外的方位提示靠它：朝这个向量指向的屏幕边缘转，就能把目标转进画面。
+    /// 点与相机重合时没有方位，返回 `None`。
+    pub fn bearing(&self, world: Vec3) -> Option<(egui::Vec2, bool)> {
+        let eye = self.eye();
+        let d = world - eye;
+        let len = d.length();
+        if !len.is_finite() || len < 1e-12 {
+            return None;
+        }
+        let d = d * (1.0 / len);
+        let fwd = (self.target - eye).normalized();
+        let right = fwd.cross(Vec3::Z).normalized();
+        let up = right.cross(fwd);
+        if !right.x.is_finite() || !up.x.is_finite() {
+            return None;
+        }
+        Some((
+            egui::vec2(d.dot(right) as f32, (-d.dot(up)) as f32),
+            d.dot(fwd) < 0.0,
+        ))
+    }
+
+    /// 绕注视点转到这样的位姿：`world` 落在离屏幕中心 `ndc` 处（归一化坐标，
+    /// ±1 = 画布边缘，y 向上），注视点与距离都不变。返回 `(yaw, pitch)`。
+    ///
+    /// 「看着目标的同时把另一个方位留在画面里」用它：例如转到能同时看见太阳系的
+    /// 角度。从正对该方位的位姿出发做牛顿迭代；`world` 与注视点重合、或迭代
+    /// 不收敛时返回 `None`。
+    pub fn pose_for_offset(&self, world: Vec3, ndc: egui::Vec2, aspect: f64) -> Option<(f64, f64)> {
+        let away = (self.target - world).normalized();
+        // 注视点与 world 重合时归一化得零向量：没有「正对」可言
+        if away.length() < 0.5 {
+            return None;
+        }
+        // 想要的方位向量：屏幕偏移 ndc ↔ 相机坐标系里垂直视轴的分量（针孔模型）
+        let t = (FOV_Y * 0.5).tan();
+        let (tx, ty) = (f64::from(ndc.x) * t * aspect, f64::from(ndc.y) * t);
+        let n = (1.0 + tx * tx + ty * ty).sqrt();
+        let want = (tx / n, -ty / n);
+
+        // 正对位姿：相机落在 world → 注视点 延长线上，world 正好被注视点挡住
+        let mut yaw = away.y.atan2(away.x);
+        let mut pitch = away.z.asin();
+        let residual = |yaw: f64, pitch: f64| -> Option<(f64, f64)> {
+            let (b, _) = Camera::from_pose(self.target, yaw, pitch, self.dist).bearing(world)?;
+            Some((f64::from(b.x) - want.0, f64::from(b.y) - want.1))
+        };
+        const H: f64 = 1e-6;
+        for _ in 0..32 {
+            let (fx, fy) = residual(yaw, pitch)?;
+            if fx.hypot(fy) < 1e-10 {
+                break;
+            }
+            let (jxx, jyx) = residual(yaw + H, pitch)?;
+            let (jxy, jyy) = residual(yaw, pitch + H)?;
+            let (a, b, c, d) = (
+                (jxx - fx) / H,
+                (jxy - fx) / H,
+                (jyx - fy) / H,
+                (jyy - fy) / H,
+            );
+            let det = a * d - b * c;
+            if det.abs() < 1e-14 {
+                return None;
+            }
+            let (mut dx, mut dy) = ((fx * d - b * fy) / det, (a * fy - fx * c) / det);
+            // 单步最多转 0.35 rad，防止雅可比病态时一步跳飞
+            let step = dx.hypot(dy);
+            if step > 0.35 {
+                dx *= 0.35 / step;
+                dy *= 0.35 / step;
+            }
+            yaw -= dx;
+            pitch -= dy;
+        }
+        let (ex, ey) = residual(yaw, pitch)?;
+        if ex.hypot(ey) > 1e-5 {
+            return None;
+        }
+        Some(wrap_over_pole(yaw, pitch))
+    }
+
     /// 屏幕一点在目标平面上的世界坐标（缩放锚点，FR-2.2）：
     /// 射线与「过注视点、垂直视线的平面」之交。
     pub fn anchor_on_target_plane(&self, screen: egui::Pos2, rect: &egui::Rect) -> Vec3 {
@@ -305,8 +419,10 @@ impl Camera {
     /// 旋转（rad 增量）。
     pub fn rotate(&mut self, dyaw: f64, dpitch: f64) {
         self.interrupt_fly();
-        self.yaw += dyaw;
-        self.pitch = (self.pitch + dpitch).clamp(-PITCH_LIMIT, PITCH_LIMIT);
+        // 越过极点就折到对面：星空可以一直转下去
+        let (yaw, pitch) = wrap_over_pole(self.yaw + dyaw, self.pitch + dpitch);
+        self.yaw = yaw;
+        self.pitch = pitch;
     }
 
     /// 以光标为锚点缩放（f>1 拉近）。
@@ -429,11 +545,46 @@ mod tests {
         assert!((c.dist - 5.0).abs() < 1e-6);
     }
 
+    /// 俯仰不再卡在 ±90°：一路往下拖，相机越过南极继续走，画面连续。
     #[test]
-    fn rotate_clamps_pitch() {
+    fn rotate_wraps_over_pole_instead_of_sticking() {
         let mut c = Camera::default();
-        c.rotate(0.0, 10.0);
-        assert!(c.pitch <= 89.9_f64.to_radians() + 1e-9);
+        let mut prev = c.eye();
+        // 相当于持续向下拖 6 圈（每步 0.01 rad，机位移动约 0.04 AU）
+        for _ in 0..1200 {
+            c.rotate(0.0, -0.01);
+            let eye = c.eye();
+            assert!(c.pitch.abs() < 90.0_f64.to_radians(), "pitch={}", c.pitch);
+            assert!((eye - prev).length() < 0.05, "越极时相机位置不该跳变");
+            prev = eye;
+        }
+        // 往回拖同样连续
+        for _ in 0..1200 {
+            c.rotate(0.0, 0.01);
+            let eye = c.eye();
+            assert!((eye - prev).length() < 0.05, "回拖越极时相机位置不该跳变");
+            prev = eye;
+        }
+    }
+
+    #[test]
+    fn wrap_keeps_eye_position() {
+        // 越极前后是同一个机位：折返只改 (yaw, pitch) 的写法
+        for from in [89.0_f64, -89.0, 20.0] {
+            for (dyaw, dpitch) in [(0.0, 2.0_f64), (0.3, -3.0), (0.0, 185.0), (0.0, 400.0)] {
+                let (raw_yaw, raw_pitch) = (0.7 + dyaw, from.to_radians() + dpitch.to_radians());
+                let unwrapped = Camera::from_pose(Vec3::ZERO, raw_yaw, raw_pitch, 10.0);
+                let (yaw, pitch) = wrap_over_pole(raw_yaw, raw_pitch);
+                let d = Camera::from_pose(Vec3::ZERO, yaw, pitch, 10.0);
+                let diff = (d.eye() - unwrapped.eye()).length();
+                assert!(diff < 1e-9, "{from}° + {dpitch}°: 机位偏了 {diff}");
+                assert!(d.pitch.abs() < 90.0_f64.to_radians());
+            }
+        }
+        // 程序化落点仍受限位约束
+        let mut f = Camera::default();
+        f.fly_to(Vec3::ZERO, 0.0, 3.0, 5.0);
+        assert!(f.fly_pitch <= PITCH_LIMIT);
     }
 
     #[test]

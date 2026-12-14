@@ -13,7 +13,8 @@ use eframe::egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, Vec2, p
 use crate::camera::{Camera, FOV_Y};
 use crate::linalg::Vec3;
 use crate::render3d::{self, SceneData};
-use crate::world::{C_AU_PER_S, LY_AU, World, fmt_dist, fmt_light, nice_step};
+use crate::typeahead::Jump;
+use crate::world::{C_AU_PER_S, Galaxy, LY_AU, World, fmt_dist, fmt_light, nice_step};
 
 const FG: Color32 = Color32::from_rgb(232, 237, 247);
 const SUB: Color32 = Color32::from_rgb(147, 160, 184);
@@ -79,6 +80,28 @@ fn min_visual_radius_au(dist_cam: f64, height_px: f32, min_px: f64) -> f64 {
     min_px / (height_px as f64 * 0.5).max(1.0) * half
 }
 
+/// 星系盘长轴在屏幕上的半径（px）。
+fn galaxy_radius_px(g: &Galaxy, dist_cam: f64, height_pts: f32) -> f64 {
+    render3d::unit_sphere_radius_px(g.radius_au(), dist_cam, f64::from(height_pts))
+}
+
+/// 星系贴片的细节档（0~1）：屏幕上不到十几像素时把碎块抹平，免得亚像素噪声闪烁。
+pub(crate) fn galaxy_detail(r_px: f64) -> f32 {
+    let t = ((r_px - 14.0) / 56.0).clamp(0.0, 1.0);
+    (t * t * (3.0 - 2.0 * t)) as f32
+}
+
+/// 本帧要画的星系：(星系, 整体不透明度)。河外星系永远在；
+/// 银河系要等相机离开盘面才显形——在太阳系里她只是身后的背景星带。
+pub(crate) fn visible_galaxies(world: &World, eye: Vec3) -> Vec<(&Galaxy, f32)> {
+    let mut list: Vec<(&Galaxy, f32)> = world.galaxies.iter().map(|g| (g, 1.0)).collect();
+    let fade = world.milky_way.exit_fade(eye);
+    if fade > 0.01 {
+        list.push((&world.milky_way, fade));
+    }
+    list
+}
+
 /// 真实大小模式下亚像素标记的半径（px）。
 ///
 /// 尺寸按真实半径**单调**映射，保证「太阳 > 木星 > 地球 > 月球」的大小次序不被反转。
@@ -113,31 +136,31 @@ pub struct HitTarget {
     pub rect: Rect,
     /// 天体在屏幕上的位置（高亮环用）
     pub marker: Pos2,
-    /// 对应的世界坐标
-    pub world: Vec3,
+    /// 点它该跳到哪、按多大的球取景（天体 = 真实半径，星系 = 盘半径，点目标 = 0）
+    pub jump: Jump,
     pub name: String,
     pub rgb: [u8; 3],
     pub pri: i32,
 }
 
 impl HitTarget {
-    fn at(marker: Pos2, radius_px: f32, world: Vec3, name: &str, rgb: [u8; 3], pri: i32) -> Self {
+    fn at(marker: Pos2, radius_px: f32, jump: Jump, name: &str, rgb: [u8; 3], pri: i32) -> Self {
         let r = radius_px.max(6.0);
         Self {
             rect: Rect::from_center_size(marker, vec2(r * 2.0, r * 2.0)),
             marker,
-            world,
+            jump,
             name: name.to_string(),
             rgb,
             pri,
         }
     }
 
-    fn label(rect: Rect, marker: Pos2, world: Vec3, name: &str, rgb: [u8; 3], pri: i32) -> Self {
+    fn label(rect: Rect, marker: Pos2, jump: Jump, name: &str, rgb: [u8; 3], pri: i32) -> Self {
         Self {
             rect,
             marker,
-            world,
+            jump,
             name: name.to_string(),
             rgb,
             pri,
@@ -604,6 +627,8 @@ pub(crate) fn body_style(id: &str) -> f32 {
         "earth" => 1.0,
         "mercury" | "venus" | "mars" | "pluto" | "ceres" | "eris" => 2.0,
         "jupiter" | "saturn" | "uranus" | "neptune" => 3.0,
+        // 小行星：岩石型（与矮行星同档，靠大小和标签区分）
+        "vesta" | "pallas" | "hygiea" => 2.0,
         _ => 0.0,
     }
 }
@@ -611,6 +636,72 @@ pub(crate) fn body_style(id: &str) -> f32 {
 /// 卫星：一律岩石型（冰卫星的底色已经偏白，斑驳+极冠足够像）。
 pub(crate) fn moon_style(_name: &str) -> f32 {
     2.0
+}
+
+/// 行星环的颗粒色：以行星本体色为底，掺 45% 白——环是冰与岩屑，比本体更亮更灰。
+fn ring_rgb(base: [u8; 3]) -> [u8; 3] {
+    let mix = |c: u8| -> u8 {
+        let v = f32::from(c) * 0.55 + 255.0 * 0.45;
+        v.clamp(0.0, 255.0) as u8
+    };
+    [mix(base[0]), mix(base[1]), mix(base[2])]
+}
+
+/// 把一圈环带塞进场景。
+///
+/// - 半径：`ring.bands` 是真实公里数，`au_per_km` 把公里折成 AU（观赏模式已按 `r_vis/r_true` 放大）；
+/// - 屏幕上外缘不到 2 px 就整圈丢掉（土星在远视角下本来就剩一个点）；
+/// - 环面与视线夹角小于约 3° 时，零厚度几何会薄到漏光，退回两条细线（近真实观测的「环消失成一条线」）。
+fn push_planet_ring(
+    sd: &mut SceneData,
+    camera: &Camera,
+    rect: Rect,
+    center: Vec3,
+    ring: &crate::world::Ring,
+    scale: f64,
+    base_rgb: [u8; 3],
+) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let au_per_km = scale / crate::world::AU_KM;
+    let au_px = camera.au_per_px(&rect).max(1e-30);
+    let r_out_px = ring.r_out_km * au_per_km / au_px;
+    if r_out_px < 2.0 {
+        return;
+    }
+    let rgb = ring_rgb(base_rgb);
+    let to_cam = (camera.eye() - center).normalized();
+    if to_cam.dot(ring.normal()).abs() < 0.05 {
+        let segs = 96usize;
+        for (r_km, alpha) in [(ring.r_in_km, 0.50f32), (ring.r_out_km, 0.40f32)] {
+            let r = r_km * au_per_km;
+            let mut pts = Vec::with_capacity(segs + 1);
+            for i in 0..=segs {
+                let a = i as f64 / segs as f64 * TAU;
+                pts.push(center + ring.axis_a() * (r * a.cos()) + ring.axis_b() * (r * a.sin()));
+            }
+            sd.push_polyline(&pts, rgb, alpha);
+        }
+        return;
+    }
+    let bands: Vec<(f64, f64, f32)> = ring
+        .bands
+        .iter()
+        .map(|b| (b.r0_km, b.r1_km, b.opacity))
+        .collect();
+    let segs = if r_out_px > 60.0 { 128 } else { 64 };
+    sd.push_ring(
+        center,
+        ring.axis_a(),
+        ring.axis_b(),
+        &bands,
+        au_per_km,
+        rgb,
+        segs,
+    );
 }
 
 /* ============================ 3D 场景构建 ============================ */
@@ -640,6 +731,13 @@ pub fn build_scene(
     let height_pts = rect.height().max(1.0);
 
     // ---- 天球装饰星（亮度呼吸，位置固定在方向球上）----
+    // 相机离开银河系盘面后，沿着假想「银河带」聚集的那部分装饰星同步变暗：
+    // 真正的银河系这时已经显形为一张盘，再留一条方向对不上的星带就穿帮了。
+    let leave_milky_way = if scene.show_sky {
+        world.milky_way.exit_fade(camera.eye())
+    } else {
+        0.0
+    };
     if scene.show_sky {
         let spread = crate::sky::sky_spread(equivalent_scale(camera, rect));
         let sky_dist = camera.dist * 1e5;
@@ -653,14 +751,13 @@ pub fn build_scene(
             // 角半径约 0.5~2.4 px，折算成世界半径
             let r_au = sky_dist * f64::from(s.r) * 0.0007;
             let alpha_boost = (f64::from(spread)).clamp(0.5, 1.5) as f32;
-            let a = (f32::from(s.alpha) * alpha_boost).clamp(1.0, 255.0) as u8;
+            let dim = 1.0 - 0.8 * leave_milky_way * s.band;
             let rgb_c = [
-                s.rgb[0],
-                s.rgb[1],
-                (s.rgb[2] as f32 * alpha_boost).clamp(0.0, 255.0) as u8,
+                (s.rgb[0] as f32 * dim).clamp(0.0, 255.0) as u8,
+                (s.rgb[1] as f32 * dim).clamp(0.0, 255.0) as u8,
+                (s.rgb[2] as f32 * alpha_boost * dim).clamp(0.0, 255.0) as u8,
             ];
             sd.push_sphere_rel(rel.to_f32(), r_au, rgb_c, 1.0);
-            let _ = a;
         }
     }
 
@@ -690,18 +787,36 @@ pub fn build_scene(
             r_true.max(min_visual_radius_au(dist_cam, height_pts, 2.5))
         };
         sd.push_sphere_styled(pos, r_vis, b.rgb, 0.0, body_style(b.id));
-        // 土星环：赤道面上两圈线（R1 简化为黄道面偏移，轴倾角视觉近似）
-        if b.rings {
-            let ring_r = r_true * 2.25;
-            let segs = 64;
-            for (mul, alpha) in [(1.0f64, 0.55f32), (0.72f64, 0.4f32)] {
-                let mut pts = Vec::with_capacity(segs + 1);
-                for i in 0..=segs {
-                    let a = i as f64 / segs as f64 * TAU;
-                    let local = Vec3::new(ring_r * mul * a.cos(), ring_r * mul * a.sin(), 0.0);
-                    pts.push(pos + local);
-                }
-                sd.push_polyline(&pts, b.rgb, alpha);
+        // 行星环：真实环带半径（环面由极轴定），观赏模式下随行星一起放大
+        if let Some(ring) = &b.ring {
+            push_planet_ring(&mut sd, camera, rect, pos, ring, r_vis / r_true, b.rgb);
+        }
+    }
+
+    // ---- 小行星带（统计背景点）----
+    //
+    // 灶神星/智神星/健神星走上面的天体通道，有标签和读数；这里只是「主带确实有这么多石头」
+    // 的观感底座：4 万粒按真实日距分布（含柯克伍德空隙），不参与命中与标签。
+    {
+        let au_px = camera.au_per_px(&rect).max(1e-30);
+        // 主带中心 2.6 AU 在屏幕上的半径；太小连点都不值得画
+        let belt_px = 2.6 / au_px;
+        if belt_px >= 6.0 {
+            // 远视角抽稀：四万个 1.8 px 的圆点会糊成一片白斑
+            let step = if belt_px < 25.0 {
+                8
+            } else if belt_px < 70.0 {
+                3
+            } else {
+                1
+            };
+            for p in world.belt.iter().step_by(step) {
+                // 太阳辐照 ∝ 1/a²，取平方根压平动态范围：外侧颗粒略暗
+                let flux = (2.75 / p.a_au.max(0.1)).sqrt().clamp(0.75, 1.3);
+                // 距离衰减：点画成固定像素大小，不衰减的话贴着行星看时四万个点会糊满天
+                let d = (p.pos - camera.eye()).length().max(0.6);
+                let atten = ((5.0 / d) * (5.0 / d)).clamp(0.15, 1.0);
+                sd.push_belt_point(p.pos, p.brightness * flux * atten as f32);
             }
         }
     }
@@ -783,6 +898,54 @@ pub fn build_scene(
             if s.far { 2.2 } else { 1.6 },
         ));
         sd.push_sphere(pos, r, s.rgb, 0.85);
+    }
+
+    // ---- 星系盘 ----
+    // 每个星系是一张躺在自己盘面里的贴片：旋臂、核球、尘带由 shader 按盘面坐标现算，
+    // 所以近看有结构、远看是一团有核的光斑，倾角与视大小都来自真实数据。
+    // 透明面之间没有深度可依，只能按「由远及近」排好序交给渲染器。
+    let mut disks: Vec<(f64, render3d::GalaxyQuad)> = Vec::new();
+    let eye = camera.eye();
+    {
+        let mut add_disk = |g: &Galaxy, alpha: f32| {
+            let center = g.pos();
+            let dist_cam = center.distance(eye);
+            let r_px = galaxy_radius_px(g, dist_cam, height_pts);
+            // 不到半个像素就不画贴片（叠加层的圆点负责报位置）
+            if !r_px.is_finite() || r_px < 0.5 {
+                return;
+            }
+            // 整个在视野外才剔除；相机贴得很近时中心可能出画，盘面却还在眼里
+            let off_screen = dist_cam > g.radius_au() * 2.0
+                && !camera
+                    .project(center, &rect)
+                    .is_some_and(|p| on_screen(p, rect, r_px as f32 + 40.0));
+            if off_screen {
+                return;
+            }
+            disks.push((
+                dist_cam,
+                render3d::GalaxyQuad {
+                    center,
+                    radius_au: g.radius_au(),
+                    axis_a: g.axis_a,
+                    axis_b: g.axis_b * g.axis_ratio,
+                    rgb: g.rgb,
+                    shape: g.shape.id(),
+                    seed: g.seed,
+                    bar: g.bar,
+                    detail: galaxy_detail(r_px),
+                    alpha,
+                },
+            ));
+        };
+        for (g, alpha) in visible_galaxies(world, eye) {
+            add_disk(g, alpha);
+        }
+    }
+    disks.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, q) in &disks {
+        sd.push_galaxy(q);
     }
 
     // ---- 黄道膜：几乎透明的黄道平面 ----
@@ -1422,6 +1585,163 @@ fn hint_pill(painter: &Painter, area: Rect, pos: Pos2, text: &str) {
     painter.galley(origin, galley, FG);
 }
 
+/* ============================ 太阳系方位牌 ============================ */
+
+/// 方位牌的圆心离画布边缘的距离
+const SUN_HINT_INSET: f32 = 40.0;
+/// 方位牌（圆牌）半径
+const SUN_HINT_RADIUS: f32 = 14.0;
+/// 太阳的配色（与 `world.json` 里太阳的 `rgb` 一致）
+const SUN: Color32 = Color32::from_rgb(255, 210, 122);
+
+/// 「太阳系在那边」方位牌：太阳系不在画面里时贴着画布边缘出现。
+#[derive(Clone, Copy, Debug)]
+pub struct SunHint {
+    /// 圆牌 + 文字的可点范围
+    pub rect: Rect,
+    /// 太阳系相对视线的屏幕方向（单位向量，y 向下）
+    pub dir: Vec2,
+}
+
+/// 太阳系不在画面里时，画出方位牌；在画面里返回 `None`。
+///
+/// 位置：沿太阳系方向把圆牌贴到画布内圈上；那里被面板 / 坐标系（`obstacles`，上一帧的
+/// 矩形）挡住时，沿内圈向两侧找最近的空位。箭头始终指向太阳系的真实方向，文字写明
+/// 距离；太阳系在相机背后时标注「身后」——这时它不在任何一个屏幕方向上，
+/// 朝箭头指的一侧转过去就能把它转进画面。
+pub fn draw_sun_hint(
+    painter: &Painter,
+    camera: &Camera,
+    rect: Rect,
+    sun: Vec3,
+    obstacles: &[Rect],
+    hover: Option<Pos2>,
+) -> Option<SunHint> {
+    let (b, behind) = camera.bearing(sun)?;
+    // 几乎正对或正背对视轴时方位向量退化，给个固定方向（放到底边），靠「身后」字样说明
+    let dir = if b.length_sq() > 1e-6 {
+        b.normalized()
+    } else {
+        Vec2::new(0.0, 1.0)
+    };
+    let alpha = match camera.project_raw(sun, &rect) {
+        Some(p) => {
+            let out = (rect.min.x - p.x)
+                .max(p.x - rect.max.x)
+                .max(rect.min.y - p.y)
+                .max(p.y - rect.max.y);
+            if out <= 0.0 {
+                return None;
+            }
+            let t = (out / 40.0).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        }
+        None => 1.0,
+    };
+
+    let font = FontId::proportional(12.0);
+    let dist_au = sun.distance(camera.eye());
+    let name = painter.layout_no_wrap(
+        if behind {
+            "太阳系（身后）"
+        } else {
+            "太阳系"
+        }
+        .to_string(),
+        font.clone(),
+        faded(FG, alpha),
+    );
+    let dist = painter.layout_no_wrap(
+        format!("· {}", crate::world::fmt_dist(dist_au)),
+        font,
+        faded(SUB, alpha),
+    );
+    let text_size = vec2(
+        name.size().x + 6.0 + dist.size().x,
+        name.size().y.max(dist.size().y),
+    );
+
+    let inset = SUN_HINT_INSET
+        .min(rect.width() * 0.3)
+        .min(rect.height() * 0.3);
+    let inner = rect.shrink(inset);
+    let center = inner.center();
+    let half = vec2(inner.width() * 0.5, inner.height() * 0.5);
+    // 把圆牌放到「从画布中心沿 d 走到内圈」的位置，文字摆在圆牌背离画布边缘的一侧
+    let place = |d: Vec2| -> (Rect, Rect, Rect) {
+        let k = (half.x / d.x.abs().max(1e-3)).min(half.y / d.y.abs().max(1e-3));
+        let p = center + d * k;
+        let badge = Rect::from_center_size(p, Vec2::splat(SUN_HINT_RADIUS * 2.0));
+        let (tx0, ty0) = if d.y.abs() >= d.x.abs() {
+            let top = if d.y < 0.0 {
+                p.y + SUN_HINT_RADIUS + 4.0
+            } else {
+                p.y - SUN_HINT_RADIUS - 4.0 - text_size.y
+            };
+            (p.x - text_size.x * 0.5, top)
+        } else {
+            let left = if d.x < 0.0 {
+                p.x + SUN_HINT_RADIUS + 4.0
+            } else {
+                p.x - SUN_HINT_RADIUS - 4.0 - text_size.x
+            };
+            (left, p.y - text_size.y * 0.5)
+        };
+        // 落在四角时文字会伸出画布，夹回来
+        let left = tx0.clamp(
+            rect.min.x + 4.0,
+            (rect.max.x - 4.0 - text_size.x).max(rect.min.x + 4.0),
+        );
+        let top = ty0.clamp(
+            rect.min.y + 4.0,
+            (rect.max.y - 4.0 - text_size.y).max(rect.min.y + 4.0),
+        );
+        let text = Rect::from_min_size(pos2(left, top), text_size);
+        (badge.union(text), badge, text)
+    };
+    let free = |r: Rect| obstacles.iter().all(|o| !r.intersects(o.expand(4.0)));
+    let rotate =
+        |d: Vec2, a: f32| Vec2::new(d.x * a.cos() - d.y * a.sin(), d.x * a.sin() + d.y * a.cos());
+    // 先试正对太阳系的位置，再以 6° 为步长向两侧找空位（最多各转 180°）
+    let step = 6.0_f32.to_radians();
+    let (hit, badge, text) = (0..=30)
+        .flat_map(|k| [1.0, -1.0].map(|s| rotate(dir, step * k as f32 * s)))
+        .map(place)
+        .find(|(hit, _, _)| free(*hit))
+        .unwrap_or_else(|| place(dir));
+
+    let c = badge.center();
+    painter.circle_filled(
+        c,
+        SUN_HINT_RADIUS,
+        faded(Color32::from_rgba_unmultiplied(14, 18, 28, 225), alpha),
+    );
+    painter.circle_stroke(c, SUN_HINT_RADIUS, Stroke::new(1.2, faded(SUN, alpha)));
+    let side = Vec2::new(-dir.y, dir.x);
+    painter.add(eframe::egui::Shape::convex_polygon(
+        vec![
+            c + dir * 8.0,
+            c - dir * 4.5 + side * 5.0,
+            c - dir * 4.5 - side * 5.0,
+        ],
+        faded(SUN, alpha),
+        Stroke::NONE,
+    ));
+    painter.galley(text.min, name, faded(FG, alpha));
+    painter.galley(
+        pos2(text.min.x + text_size.x - dist.size().x, text.min.y),
+        dist,
+        faded(SUB, alpha),
+    );
+    if hover.is_some_and(|p| hit.expand(4.0).contains(p)) {
+        hint_pill(painter, rect, c, "点击转向太阳系（保持当前距离）");
+    }
+    Some(SunHint {
+        rect: hit.expand(4.0),
+        dir,
+    })
+}
+
 /* ============================ 屏幕叠加层 ============================ */
 
 /// 主入口：3D 回贴 + 标签/标记/提示。`hover` 为画布内的光标（悬停轨道用）。
@@ -1500,10 +1820,11 @@ fn draw_overlays(
         }
 
         // 可点目标：标记本身（右键跳转）
+        let jump = Jump::Body { pos, r_au: r_true };
         hits.push(HitTarget::at(
             p,
             r_px.max(6.0) as f32,
-            pos,
+            jump,
             b.name,
             b.rgb,
             b.pri,
@@ -1539,7 +1860,14 @@ fn draw_overlays(
             b.pri,
             rect,
         ) {
-            hits.push(HitTarget::label(lr, p, pos, b.name, b.rgb, b.pri));
+            hits.push(HitTarget::label(
+                lr,
+                p,
+                Jump::Body { pos, r_au: r_true },
+                b.name,
+                b.rgb,
+                b.pri,
+            ));
         }
     }
 
@@ -1582,7 +1910,7 @@ fn draw_overlays(
             hits.push(HitTarget::at(
                 p,
                 r_px.max(4.0) as f32,
-                pos,
+                Jump::Body { pos, r_au: r_true },
                 m.name,
                 m.rgb,
                 30,
@@ -1608,7 +1936,14 @@ fn draw_overlays(
                 30,
                 rect,
             ) {
-                hits.push(HitTarget::label(lr, p, pos, m.name, m.rgb, 30));
+                hits.push(HitTarget::label(
+                    lr,
+                    p,
+                    Jump::Body { pos, r_au: r_true },
+                    m.name,
+                    m.rgb,
+                    30,
+                ));
             }
         }
     }
@@ -1644,7 +1979,8 @@ fn draw_overlays(
         hits.push(HitTarget::at(
             p,
             marker_r.max(6.0),
-            pos,
+            // 探测器是点目标：跳过去停在固定距离
+            Jump::Body { pos, r_au: 0.0 },
             pr.name,
             pr.rgb,
             pr.pri,
@@ -1670,7 +2006,14 @@ fn draw_overlays(
             pr.pri,
             rect,
         ) {
-            hits.push(HitTarget::label(lr, p, pos, pr.name, pr.rgb, pr.pri));
+            hits.push(HitTarget::label(
+                lr,
+                p,
+                Jump::Body { pos, r_au: 0.0 },
+                pr.name,
+                pr.rgb,
+                pr.pri,
+            ));
         }
     }
 
@@ -1686,7 +2029,11 @@ fn draw_overlays(
         let sz = if s.far { 4.0f32 } else { 3.0f32 };
         painter.circle_filled(p, sz, rgb(s.rgb, 255));
         painter.circle_stroke(p, sz + 4.0, Stroke::new(1.0, rgb(s.rgb, 76)));
-        hits.push(HitTarget::at(p, sz + 4.0, pos, s.name, s.rgb, s.pri));
+        let star_jump = Jump::Body {
+            pos,
+            r_au: crate::world::STAR_RADIUS_AU,
+        };
+        hits.push(HitTarget::at(p, sz + 4.0, star_jump, s.name, s.rgb, s.pri));
         if !scene.show_labels {
             continue;
         }
@@ -1704,7 +2051,79 @@ fn draw_overlays(
             s.pri,
             rect,
         ) {
-            hits.push(HitTarget::label(lr, p, pos, s.name, s.rgb, s.pri));
+            hits.push(HitTarget::label(lr, p, star_jump, s.name, s.rgb, s.pri));
+        }
+    }
+
+    // ---- 星系（含银河系：相机离开盘面后才出现）----
+    // 盘面本身画出来之后就不再叠固定大小的圆点/圆环，只在缩成一两个像素时用圆点报位置。
+    for (g, alpha) in visible_galaxies(world, camera.eye()) {
+        let pos = g.pos();
+        let Some(p) = camera.project(pos, &rect) else {
+            continue;
+        };
+        let dist_cam = pos.distance(camera.eye());
+        let r_px = galaxy_radius_px(g, dist_cam, height_pts) as f32;
+        if !on_screen(p, rect, r_px + 40.0) {
+            continue;
+        }
+        let a8 = |v: f32| (v * alpha).clamp(0.0, 255.0) as u8;
+        let mut sub = format!("{} · {}", fmt_dist(g.dist_au()), g.kind);
+        if g.kind.is_empty() {
+            sub = fmt_dist(g.dist_au());
+        }
+        if r_px < 2.5 {
+            // 缩成一个点：实心点 + 一圈弱环，比恒星点大一档
+            painter.circle_filled(p, 1.8, rgb(g.rgb, a8(235.0)));
+            painter.circle_stroke(p, 4.5, Stroke::new(1.0, rgb(g.rgb, a8(70.0))));
+        }
+        // 命中区：小点按最小可点尺寸，大盘覆盖盘面的大部分
+        let hit_r = if r_px < 2.5 {
+            7.0
+        } else {
+            (r_px * 0.8).clamp(7.0, 420.0)
+        };
+        let galaxy_jump = Jump::Galaxy {
+            pos,
+            r_au: g.radius_au(),
+        };
+        hits.push(HitTarget::at(p, hit_r, galaxy_jump, g.name, g.rgb, g.pri));
+        if !scene.show_labels {
+            continue;
+        }
+        let sub2: &str = &sub;
+        let note: &str = g.note;
+        let with_note = r_px >= 40.0 && !note.is_empty();
+        // 大盘的标签落在盘缘内侧，别被甩出画面
+        let fade = label_fade(camera, pos) * alpha;
+        let placed = if with_note {
+            placer.place(
+                painter,
+                p,
+                &[
+                    (g.name, 12.0, faded(FG, fade)),
+                    (sub2, 11.0, faded(SUB, fade)),
+                    (note, 10.5, faded(SUB, fade * 0.85)),
+                ],
+                r_px.min(60.0) + 8.0,
+                g.pri,
+                rect,
+            )
+        } else {
+            placer.place(
+                painter,
+                p,
+                &[
+                    (g.name, 12.0, faded(FG, fade)),
+                    (sub2, 11.0, faded(SUB, fade)),
+                ],
+                r_px.min(60.0) + 8.0,
+                g.pri,
+                rect,
+            )
+        };
+        if let Some(lr) = placed {
+            hits.push(HitTarget::label(lr, p, galaxy_jump, g.name, g.rgb, g.pri));
         }
     }
 
@@ -1853,6 +2272,11 @@ pub fn light_reached(world: &World, light_t: f64) -> String {
     for s in &world.stars {
         if s.dist_au() <= r {
             hits.push((s.dist_au(), s.name));
+        }
+    }
+    for g in &world.galaxies {
+        if g.dist_au() <= r {
+            hits.push((g.dist_au(), g.name));
         }
     }
     hits.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));

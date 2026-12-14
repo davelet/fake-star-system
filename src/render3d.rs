@@ -42,6 +42,61 @@ pub struct MembraneVertex {
     pub pos: [f32; 3],
 }
 
+/// 一张星系贴片的绘制输入：一张躺在盘面里的正方形，外观由 shader 按 `(u, v)` 现算。
+#[derive(Clone, Copy)]
+pub struct GalaxyQuad {
+    /// 星系中心（世界坐标 AU）
+    pub center: Vec3,
+    /// 盘面长轴半径（AU）
+    pub radius_au: f64,
+    /// 盘面内的长 / 短轴单位向量（短轴已含轴比缩放）
+    pub axis_a: Vec3,
+    pub axis_b: Vec3,
+    pub rgb: [u8; 3],
+    /// 外观编号（见 [`crate::world::GalaxyShape::id`]）
+    pub shape: f32,
+    /// 程序化图案种子
+    pub seed: f32,
+    /// 棒的半长（盘半径为单位）
+    pub bar: f32,
+    /// 细节档 0~1：屏幕上太小时抹平碎块，免得亚像素噪声闪烁
+    pub detail: f32,
+    /// 整体不透明度（银河系淡入用）
+    pub alpha: f32,
+}
+
+/// 星系贴片顶点：`uv` 是**盘面坐标**（长/短轴方向各 ±1），与视线无关。
+/// 旋臂、核球、尘带全在这个坐标里算，所以盘面怎么倾斜、相机怎么绕都不变形。
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GalaxyVertex {
+    pub pos: [f32; 3],
+    pub uv: [f32; 2],
+    /// rgb + 整体不透明度
+    pub color: [f32; 4],
+    /// x = 外观编号, y = 种子, z = 棒长, w = 细节档
+    pub params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RingVertex {
+    /// xyz = 相机相对位置(AU)
+    pub pos: [f32; 4],
+    /// xyz = 环面法线（相机相对系里方向不变），w = 不透明度
+    pub normal_alpha: [f32; 4],
+    /// rgb + 预留
+    pub color: [f32; 4],
+}
+
+/// 小行星带的一粒：相机相对位置(xyz) + 亮度(w)。绘制成固定像素大小的圆点。
+/// 位置与亮度打包成同一个 `vec4`，属性布局就是 `Float32x3 + Float32`，不多占带宽。
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct BeltVertex {
+    pub pos_bright: [f32; 4],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Uniforms {
@@ -50,7 +105,13 @@ struct Uniforms {
     light_ambient: [f32; 4],
     /// xyz = 相机世界位置（f32，仅参考），w = 保留
     camera: [f32; 4],
+    /// x = 画面宽(px)，y = 画面高(px)，z = 小行星点直径(px)，w = 保留
+    /// （只有点精灵 shader 声明这一项，其他 shader 读到的是同一 buffer 的前缀）
+    screen: [f32; 4],
 }
+
+/// 小行星带一粒在屏幕上的直径（px）。真实角径远小于 1 px，所以固定画成小点。
+const BELT_POINT_PX: f32 = 1.8;
 
 /// 一帧的全部绘制输入。
 pub struct SceneData {
@@ -69,6 +130,13 @@ pub struct SceneData {
     pub light_disk_verts: Vec<MembraneVertex>,
     /// 光速盘半径（AU），经 uniform.camera.w 送进 shader；<=0 = 不画。
     pub light_r: f64,
+    /// 星系贴片顶点（透明混合、不写深度，最后画）。调用方须按**由远及近**排好序：
+    /// 透明面之间没有深度可依，只能靠绘制顺序叠对。
+    pub galaxies: Vec<GalaxyVertex>,
+    /// 环带顶点（透明混合、不写深度、不剔面）。也按由远及近排。
+    pub rings: Vec<RingVertex>,
+    /// 小行星带背景点（相机相对位置 + 亮度）
+    pub belt: Vec<BeltVertex>,
     pub width_px: u32,
     pub height_px: u32,
     /// 背景清屏色
@@ -87,6 +155,9 @@ impl SceneData {
             membrane_verts: Vec::new(),
             light_disk_verts: Vec::new(),
             light_r: 0.0,
+            galaxies: Vec::new(),
+            rings: Vec::new(),
+            belt: Vec::new(),
             width_px: width_px.max(1),
             height_px: height_px.max(1),
             clear: [0.02, 0.025, 0.045, 1.0],
@@ -204,9 +275,236 @@ impl SceneData {
         }
         self.light_r = r_au;
     }
+
+    /// 星系贴片：盘面里的 `±a ±b` 正方形，拆成两个三角形（6 个顶点）。
+    pub fn push_galaxy(&mut self, g: &GalaxyQuad) {
+        let r = g.radius_au;
+        if !(r.is_finite() && r > 0.0 && g.alpha > 0.0) {
+            return;
+        }
+        let color = [
+            f32::from(g.rgb[0]) / 255.0,
+            f32::from(g.rgb[1]) / 255.0,
+            f32::from(g.rgb[2]) / 255.0,
+            g.alpha.clamp(0.0, 1.0),
+        ];
+        let params = [g.shape, g.seed, g.bar, g.detail.clamp(0.0, 1.0)];
+        for (u, v) in [
+            (-1.0f64, -1.0),
+            (1.0, -1.0),
+            (1.0, 1.0),
+            (-1.0, -1.0),
+            (1.0, 1.0),
+            (-1.0, 1.0),
+        ] {
+            let corner = g.center + g.axis_a * (u * r) + g.axis_b * (v * r);
+            let rel = self.rel(corner);
+            self.galaxies.push(GalaxyVertex {
+                pos: rel,
+                uv: [u as f32, v as f32],
+                color,
+                params,
+            });
+        }
+    }
+
+    /// 环系：`bands` 里每条是 (内缘 km, 外缘 km, 不透明度)，`au_per_km` 把公里折成 AU
+    /// （已含观赏模式的放大系数）。环面法线取 `axis_a × axis_b`。
+    /// 参数是一整套环面描述（中心 + 两条轴 + 带表 + 折算 + 配色 + 分段），拆结构体反而绕。
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_ring(
+        &mut self,
+        center: Vec3,
+        axis_a: Vec3,
+        axis_b: Vec3,
+        bands: &[(f64, f64, f32)],
+        au_per_km: f64,
+        rgb: [u8; 3],
+        segments: usize,
+    ) {
+        if !(au_per_km.is_finite() && au_per_km > 0.0) || segments < 3 {
+            return;
+        }
+        let n = axis_a.cross(axis_b).normalized();
+        let color = [
+            f32::from(rgb[0]) / 255.0,
+            f32::from(rgb[1]) / 255.0,
+            f32::from(rgb[2]) / 255.0,
+            1.0,
+        ];
+        let normal = [n.x as f32, n.y as f32, n.z as f32];
+        let step = std::f64::consts::TAU / segments as f64;
+        for &(r0_km, r1_km, opacity) in bands {
+            let r0 = r0_km * au_per_km;
+            let r1 = r1_km * au_per_km;
+            if !(r1 > r0 && r0 > 0.0) || opacity <= 0.0 {
+                continue;
+            }
+            for i in 0..segments {
+                let a0 = i as f64 * step;
+                let a1 = (i + 1) as f64 * step;
+                let (s0, c0) = a0.sin_cos();
+                let (s1, c1) = a1.sin_cos();
+                let p = |r: f64, s: f64, c: f64| {
+                    let w = center + axis_a * (r * c) + axis_b * (r * s);
+                    let rel = self.rel(w);
+                    RingVertex {
+                        pos: [rel[0], rel[1], rel[2], 0.0],
+                        normal_alpha: [normal[0], normal[1], normal[2], opacity.clamp(0.0, 1.0)],
+                        color,
+                    }
+                };
+                let v00 = p(r0, s0, c0);
+                let v10 = p(r1, s0, c0);
+                let v11 = p(r1, s1, c1);
+                let v01 = p(r0, s1, c1);
+                self.rings
+                    .extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+            }
+        }
+    }
+
+    /// 小行星带的一粒。`brightness` 0~1，用来压住密集处的整体亮度。
+    pub fn push_belt_point(&mut self, world: Vec3, brightness: f32) {
+        let rel = self.rel(world);
+        self.belt.push(BeltVertex {
+            pos_bright: [rel[0], rel[1], rel[2], brightness.clamp(0.0, 1.0)],
+        });
+    }
 }
 
 /* ============================ 着色器 ============================ */
+
+/// 行星环：一圈圈真实半径的环带，按颗粒层散射的规律着色。
+///
+/// - 光照：环是离散颗粒，正对太阳的一面与背对太阳的一面都会散射可见光，
+///   所以用 `|dot(n, toSun)|` 而不是球体那种 `max(dot, 0)`（否则半圈凭空消失）。
+/// - 前向散射：太阳躲在环背后时，薄环会突然变亮（土星环真实观测特征），
+///   用 `pow(dot(view, -toSun), 8)` 提亮。
+/// - 遮挡：环不写深度，但做深度测试，于是行星本体会遮住环的远侧。
+const RING_WGSL: &str = r#"
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    light_ambient: vec4<f32>,
+    // xyz = 太阳的相机相对位置，w = 保留
+    camera: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: Uniforms;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) opacity: f32,
+    @location(3) color: vec3<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) to_sun: vec3<f32>,
+    @location(2) view: vec3<f32>,
+    @location(3) color: vec3<f32>,
+    @location(4) opacity: f32,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    var out: VsOut;
+    out.clip = u.view_proj * vec4<f32>(in.pos, 1.0);
+    out.normal = normalize(in.normal);
+    out.color = in.color;
+    out.opacity = in.opacity;
+    out.to_sun = normalize(u.camera.xyz - in.pos);
+    let l = length(in.pos);
+    if l > 1e-20 {
+        out.view = -in.pos / l;
+    } else {
+        out.view = out.normal;
+    }
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let cos_i = abs(dot(in.normal, in.to_sun));
+    let fwd = pow(max(dot(in.view, -in.to_sun), 0.0), 8.0);
+    let lit = 0.28 + 0.72 * cos_i;
+    let a = clamp(in.opacity * (lit + 0.55 * fwd), 0.0, 1.0);
+    let c = min(in.color * (0.55 + 0.45 * cos_i) * (1.0 + 0.35 * fwd), vec3<f32>(1.0, 1.0, 1.0));
+    return vec4<f32>(c, a);
+}
+"#;
+
+/// 小行星带背景点：每粒实例化成一个固定像素直径的柔和圆点。
+/// 真实小行星在屏幕上远小于 1 px，所以这里不按角径缩放，改按固定尺寸 + 亮度权重画，
+/// 靠密度本身形成「带」的观感。
+const BELT_WGSL: &str = r#"
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    light_ambient: vec4<f32>,
+    camera: vec4<f32>,
+    // x = 画面宽(px), y = 高(px), z = 点直径(px), w = 保留
+    screen: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: Uniforms;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) bright: f32,
+};
+
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) local: vec2<f32>,
+    @location(1) bright: f32,
+};
+
+const QUAD_CORNER: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
+);
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32, in: VsIn) -> VsOut {
+    var out: VsOut;
+    var clip = u.view_proj * vec4<f32>(in.pos, 1.0);
+    if clip.w <= 0.0 {
+        // 相机背后：丢到裁剪体外
+        out.clip = vec4<f32>(0.0, 0.0, -2.0, 1.0);
+        out.local = vec2<f32>(0.0, 0.0);
+        out.bright = 0.0;
+        return out;
+    }
+    // 六个角显式展开（不依赖对 const 数组的动态下标）
+    var c = vec2<f32>(-1.0, -1.0);
+    switch vi {
+        case 1u: { c = vec2<f32>(1.0, -1.0); }
+        case 2u: { c = vec2<f32>(1.0, 1.0); }
+        case 3u: { c = vec2<f32>(-1.0, -1.0); }
+        case 4u: { c = vec2<f32>(1.0, 1.0); }
+        case 5u: { c = vec2<f32>(-1.0, 1.0); }
+        default: { c = vec2<f32>(-1.0, -1.0); }
+    }
+    let half_px = u.screen.z * 0.5;
+    let offset = vec2<f32>(half_px / u.screen.x, half_px / u.screen.y) * clip.w * 2.0;
+    clip = vec4<f32>(clip.xy + c * offset, clip.z, clip.w);
+    out.clip = clip;
+    out.local = c;
+    out.bright = in.bright;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let r = length(in.local);
+    if r > 1.0 {
+        discard;
+    }
+    let edge = 1.0 - smoothstep(0.35, 1.0, r);
+    let a = edge * 0.50 * in.bright;
+    return vec4<f32>(0.86, 0.82, 0.73, a);
+}
+"#;
 
 const SPHERE_WGSL: &str = r#"
 struct Uniforms {
@@ -550,6 +848,176 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// 星系盘：一张躺在盘面里的贴片，外观全部由 shader 按**盘面坐标** `uv` 现算。
+///
+/// 不贴纹理：旋臂（对数螺线）、核球、尘带、HII 区、棒都是程序化图案，
+/// 所以任意倾角、任意远近都保持正确透视——插值出来的 `uv` 是透视正确的，
+/// 盘面倾斜时图案自然被压扁，而表面亮度不变（和真实星系一致）。
+/// `params`：x = 外观编号（0 旋涡 / 1 麦哲伦型 / 2 椭圆 / 3 矮星系），
+/// y = 种子，z = 棒长，w = 细节档（屏幕上太小时抹平碎块）。
+const GALAXY_WGSL: &str = r#"
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    light_ambient: vec4<f32>,
+    camera: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: Uniforms;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) params: vec4<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) params: vec4<f32>,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    var out: VsOut;
+    out.clip = u.view_proj * vec4<f32>(in.pos, 1.0);
+    out.uv = in.uv;
+    out.color = in.color;
+    out.params = in.params;
+    return out;
+}
+
+/* ---- 2D 值噪声（盘面坐标域，不随视角变） ---- */
+fn hash21(p: vec2<f32>) -> f32 {
+    // 不用 `fract(sin(...) * 大数)`：GPU 上 sin 的精度不够，会沿坐标轴出细缝
+    var p3 = fract(vec3<f32>(p.xyx) * 0.1031);
+    p3 = p3 + vec3<f32>(dot(p3, p3.yzx + 33.33));
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn vnoise2(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let ux = f.x * f.x * (3.0 - 2.0 * f.x);
+    let uy = f.y * f.y * (3.0 - 2.0 * f.y);
+    let a = hash21(i);
+    let b = hash21(i + vec2<f32>(1.0, 0.0));
+    let c = hash21(i + vec2<f32>(0.0, 1.0));
+    let d = hash21(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, ux), mix(c, d, ux), uy);
+}
+
+fn fbm2(p0: vec2<f32>) -> f32 {
+    var v = 0.0;
+    var a = 0.5;
+    var p = p0;
+    for (var k = 0; k < 4; k = k + 1) {
+        v = v + a * vnoise2(p);
+        p = p * 2.07 + vec2<f32>(3.1, 1.7);
+        a = a * 0.5;
+    }
+    return v;
+}
+
+/// 星系自己的色调只占一半：主体仍是「核暖、臂冷」的通用渐变。
+fn tinted(c: vec3<f32>, tint: vec3<f32>) -> vec3<f32> {
+    return mix(c, c * tint * 1.3, 0.5);
+}
+
+/// 一张盘在盘面坐标 `uv` 处的颜色与不透明度。
+fn galaxy(uv: vec2<f32>, tint: vec3<f32>, params: vec4<f32>) -> vec4<f32> {
+    let shape = params.x;
+    let seed = params.y;
+    let bar = params.z;
+    let detail = params.w;
+    let r = length(uv);
+    if (r >= 1.0) {
+        return vec4<f32>(0.0);
+    }
+    let warm = vec3<f32>(1.0, 0.90, 0.74);
+    let cool = vec3<f32>(0.70, 0.79, 1.0);
+    let off = vec2<f32>(seed * 17.31, seed * 9.13);
+
+    if (shape < 0.5) {
+        // ---- 旋涡星系 ----
+        // 指数盘 + 软边
+        let disk = exp(-r * 2.3) * (1.0 - smoothstep(0.86, 1.0, r));
+        // 两条对数旋臂，再叠一组更弱的臂间细臂
+        let wind = 4.6;
+        let ph = 2.0 * atan2(uv.y, uv.x) - wind * log(r + 0.12) + seed * 6.2831853;
+        var arm = 0.5 + 0.5 * cos(ph);
+        arm = arm * arm * arm;
+        var arm4 = 0.5 + 0.5 * cos(2.0 * ph);
+        arm4 = arm4 * arm4 * arm4 * arm4 * arm4 * arm4 * 0.5;
+        // 旋臂上的碎块（星团 / HII 区）：只在屏幕够大时出现
+        let clump = fbm2(uv * 8.5 + off);
+        let clumpy = arm * (0.25 + 1.9 * clump) + arm4 * (0.3 + 1.2 * clump);
+        let arms = mix(arm + arm4, clumpy, detail);
+        // 尘带：贴在旋臂内侧的暗线
+        var dust = 0.5 + 0.5 * cos(ph + 0.85);
+        dust = dust * dust * dust * dust * dust * dust;
+        dust = dust * smoothstep(0.12, 0.28, r) * (1.0 - smoothstep(0.70, 0.92, r))
+            * detail * (0.4 + 0.9 * fbm2(uv * 11.0 - off));
+        // 核球 + 核 + 棒
+        let bulge = exp(-(r * r) / 0.010);
+        let nucleus = exp(-(r * r) / 0.0008);
+        var bar_i = 0.0;
+        if (bar > 0.01) {
+            let bu = uv.x / (bar * 0.60);
+            let bv = uv.y / (bar * 0.20);
+            bar_i = exp(-bu * bu - bv * bv);
+        }
+        // 偏粉的恒星形成区，缀在旋臂上
+        let hii = smoothstep(0.68, 0.76, fbm2(uv * 19.0 + off * 1.7))
+            * arms * detail * smoothstep(0.14, 0.25, r);
+        let radial = smoothstep(0.04, 0.55, r);
+        let col = tinted(mix(warm, cool, radial), tint);
+        let i = disk * (0.55 + 1.15 * arms) * (1.0 - 0.62 * dust)
+            + 1.05 * bulge + 1.6 * nucleus + 0.8 * bar_i;
+        let c = col * i + hii * vec3<f32>(0.95, 0.55, 0.75) * 0.45 * disk;
+        let a = clamp(i * 1.5 + hii * 0.4, 0.0, 1.0);
+        return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), a);
+    } else if (shape < 1.5) {
+        // ---- 麦哲伦型不规则星系：偏心的棒 + 零散亮斑，没有清晰旋臂 ----
+        let disk = exp(-r * 2.6) * (1.0 - smoothstep(0.60, 1.0, r));
+        let q = uv - vec2<f32>(0.10, -0.05);
+        let bu = q.x / 0.30;
+        let bv = q.y / 0.085;
+        let bar_i = exp(-bu * bu - bv * bv);
+        let n1 = fbm2(uv * 4.2 + off);
+        let blotch = smoothstep(0.34, 0.80, n1 + 0.35 * bar_i);
+        let knots = smoothstep(0.70, 0.77, fbm2(uv * 15.0 + off * 2.3));
+        let radial = smoothstep(0.0, 0.6, r);
+        let col = tinted(mix(vec3<f32>(1.0, 0.92, 0.80), cool, radial * 0.85), tint);
+        let i = 0.42 * disk + 1.05 * disk * blotch * mix(0.75, 1.0, detail)
+            + 0.40 * bar_i + 0.90 * knots * disk * detail;
+        let hii = knots * smoothstep(0.45, 0.60, n1) * detail;
+        let c = col * i * 1.10 + hii * vec3<f32>(0.95, 0.55, 0.70) * 0.45;
+        return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(i * 1.5, 0.0, 1.0));
+    } else if (shape < 2.5) {
+        // ---- 椭圆星系：平滑的光晕 + 亮核 ----
+        let i = exp(-r * 3.2) * (1.0 - smoothstep(0.55, 1.0, r)) + 0.9 * exp(-(r * r) / 0.0025);
+        let col = tinted(mix(vec3<f32>(1.0, 0.93, 0.80), vec3<f32>(0.86, 0.88, 1.0), smoothstep(0.0, 0.7, r)), tint);
+        return vec4<f32>(clamp(col * i * 1.25, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(i, 0.0, 1.0));
+    }
+    // ---- 矮椭球星系：又暗又弥散 ----
+    let i = 0.60 * exp(-r * 2.8) * (1.0 - smoothstep(0.55, 1.0, r))
+        * (0.85 + 0.5 * fbm2(uv * 6.0 + off) * detail);
+    let col = tinted(mix(vec3<f32>(1.0, 0.94, 0.84), vec3<f32>(0.88, 0.90, 1.0), smoothstep(0.0, 0.7, r)), tint);
+    return vec4<f32>(clamp(col * i * 1.3, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(i * 1.2, 0.0, 1.0));
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    var c = galaxy(in.uv, in.color.rgb, in.params);
+    c.a = c.a * in.color.a;
+    if (c.a < 0.004) {
+        discard;
+    }
+    return c;
+}
+"#;
+
 const BLIT_WGSL: &str = r#"
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
@@ -623,6 +1091,9 @@ pub struct GpuState {
     line_pipeline: wgpu::RenderPipeline,
     membrane_pipeline: wgpu::RenderPipeline,
     light_disk_pipeline: wgpu::RenderPipeline,
+    galaxy_pipeline: wgpu::RenderPipeline,
+    ring_pipeline: wgpu::RenderPipeline,
+    belt_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     uniform_bind: wgpu::BindGroup,
@@ -636,6 +1107,12 @@ pub struct GpuState {
     line_capacity: u32,
     membrane_buf: wgpu::Buffer,
     light_disk_buf: wgpu::Buffer,
+    galaxy_buf: wgpu::Buffer,
+    galaxy_capacity: u32,
+    ring_buf: wgpu::Buffer,
+    ring_capacity: u32,
+    belt_buf: wgpu::Buffer,
+    belt_capacity: u32,
     color_tex: wgpu::Texture,
     color_view: wgpu::TextureView,
     depth_tex: wgpu::Texture,
@@ -664,9 +1141,21 @@ impl GpuState {
             label: Some("light_disk"),
             source: wgpu::ShaderSource::Wgsl(LIGHT_DISK_WGSL.into()),
         });
+        let galaxy_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("galaxy"),
+            source: wgpu::ShaderSource::Wgsl(GALAXY_WGSL.into()),
+        });
         let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("blit"),
             source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
+        });
+        let ring_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ring"),
+            source: wgpu::ShaderSource::Wgsl(RING_WGSL.into()),
+        });
+        let belt_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("belt"),
+            source: wgpu::ShaderSource::Wgsl(BELT_WGSL.into()),
         });
 
         let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -902,6 +1391,147 @@ impl GpuState {
             cache: None,
         });
 
+        // 星系贴片：双面、透明混合；做深度测试（被近处天体遮挡）但不写深度。
+        let galaxy_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("galaxy_pipeline"),
+            layout: Some(&line_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &galaxy_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<GalaxyVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3,
+                        1 => Float32x2,
+                        2 => Float32x4,
+                        3 => Float32x4
+                    ],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &galaxy_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None, // 双面：盘的正面反面都要能看
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                depth_write_enabled: Some(false),
+                ..depth_state.clone()
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // 行星环：双面扇环，透明混合，深度测试但不写深度（行星本体遮挡远侧）
+        let ring_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ring_pipeline"),
+            layout: Some(&line_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &ring_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<RingVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    // 显式偏移：结构里每个字段都是 vec4 对齐的，不能用紧凑打包的默认偏移
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 16,
+                            shader_location: 1,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32,
+                            offset: 28,
+                            shader_location: 2,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 32,
+                            shader_location: 3,
+                        },
+                    ],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &ring_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                depth_write_enabled: Some(false),
+                ..depth_state.clone()
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // 小行星带背景点：实例化的固定像素圆点，透明混合、不写深度
+        let belt_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("belt_pipeline"),
+            layout: Some(&line_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &belt_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<BeltVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &belt_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                depth_write_enabled: Some(false),
+                ..depth_state.clone()
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("blit_pipeline"),
             layout: Some(&blit_pipeline_layout),
@@ -974,6 +1604,28 @@ impl GpuState {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let galaxy_capacity = 256;
+        let galaxy_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("galaxies"),
+            size: galaxy_capacity as u64 * std::mem::size_of::<GalaxyVertex>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // 环带：土星的 8 条 + 天王星的 6 条环形，按 128 段/条算也就 1 万个顶点
+        let ring_capacity = 16384;
+        let ring_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rings"),
+            size: ring_capacity as u64 * std::mem::size_of::<RingVertex>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let belt_capacity = 4096;
+        let belt_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("belt"),
+            size: belt_capacity as u64 * std::mem::size_of::<BeltVertex>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let (color_tex, color_view, depth_tex, depth_view) = Self::make_targets(device, 2, 2);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -990,6 +1642,9 @@ impl GpuState {
             line_pipeline,
             membrane_pipeline,
             light_disk_pipeline,
+            galaxy_pipeline,
+            ring_pipeline,
+            belt_pipeline,
             blit_pipeline,
             uniform_buf,
             uniform_bind,
@@ -1003,6 +1658,12 @@ impl GpuState {
             line_capacity,
             membrane_buf,
             light_disk_buf,
+            galaxy_buf,
+            galaxy_capacity,
+            ring_buf,
+            ring_capacity,
+            belt_buf,
+            belt_capacity,
             color_tex,
             color_view,
             depth_tex,
@@ -1035,7 +1696,10 @@ impl GpuState {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            // COPY_SRC：测试里把画面回读成 PNG，目视检查着色器效果
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let color_view = color.create_view(&Default::default());
@@ -1128,6 +1792,45 @@ impl GpuState {
         }
     }
 
+    fn ensure_galaxy_capacity(&mut self, device: &wgpu::Device, n: u32) {
+        if n > self.galaxy_capacity {
+            let cap = n.next_power_of_two().max(256);
+            self.galaxy_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("galaxies"),
+                size: cap as u64 * std::mem::size_of::<GalaxyVertex>() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.galaxy_capacity = cap;
+        }
+    }
+
+    fn ensure_ring_capacity(&mut self, device: &wgpu::Device, n: u32) {
+        if n > self.ring_capacity {
+            let cap = n.next_power_of_two().max(16384);
+            self.ring_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rings"),
+                size: cap as u64 * std::mem::size_of::<RingVertex>() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.ring_capacity = cap;
+        }
+    }
+
+    fn ensure_belt_capacity(&mut self, device: &wgpu::Device, n: u32) {
+        if n > self.belt_capacity {
+            let cap = n.next_power_of_two().max(4096);
+            self.belt_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("belt"),
+                size: cap as u64 * std::mem::size_of::<BeltVertex>() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.belt_capacity = cap;
+        }
+    }
+
     fn draw_scene(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -1136,6 +1839,7 @@ impl GpuState {
         line_count: u32,
     ) {
         // 顺序：不透明球体（写深度）→ 黄道膜/光速盘（混合、被近处天体遮挡）→ 线（混合、同样受深度测试）
+        // → 星系贴片（混合、不写深度，最后画）
         if sphere_count > 0 {
             pass.set_pipeline(&self.sphere_pipeline);
             pass.set_bind_group(0, &self.uniform_bind, &[]);
@@ -1156,13 +1860,203 @@ impl GpuState {
             pass.set_vertex_buffer(0, self.light_disk_buf.slice(..));
             pass.draw(0..scene.light_disk_verts.len() as u32, 0..1);
         }
+        if !scene.rings.is_empty() {
+            pass.set_pipeline(&self.ring_pipeline);
+            pass.set_bind_group(0, &self.uniform_bind, &[]);
+            pass.set_vertex_buffer(0, self.ring_buf.slice(..));
+            pass.draw(0..scene.rings.len() as u32, 0..1);
+        }
         if line_count > 0 {
             pass.set_pipeline(&self.line_pipeline);
             pass.set_bind_group(0, &self.uniform_bind, &[]);
             pass.set_vertex_buffer(0, self.line_buf.slice(..));
             pass.draw(0..line_count, 0..1);
         }
-        let _ = scene;
+        if !scene.belt.is_empty() {
+            pass.set_pipeline(&self.belt_pipeline);
+            pass.set_bind_group(0, &self.uniform_bind, &[]);
+            pass.set_vertex_buffer(0, self.belt_buf.slice(..));
+            pass.draw(0..6, 0..scene.belt.len() as u32);
+        }
+        if !scene.galaxies.is_empty() {
+            pass.set_pipeline(&self.galaxy_pipeline);
+            pass.set_bind_group(0, &self.uniform_bind, &[]);
+            pass.set_vertex_buffer(0, self.galaxy_buf.slice(..));
+            pass.draw(0..scene.galaxies.len() as u32, 0..1);
+        }
+    }
+
+    /// 测试用：把一帧场景渲染到离屏目标并回读成 RGBA8（`width_px × height_px`）。
+    ///
+    /// 没有可用适配器（无 GPU / 无驱动）时返回 `None`，调用方跳过即可。
+    #[cfg(test)]
+    pub fn render_readback(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &SceneData,
+    ) -> Option<Vec<u8>> {
+        let w = scene.width_px;
+        let h = scene.height_px;
+        self.ensure_targets(device, w, h);
+        let (sphere_count, line_count, galaxy_count) = (
+            scene.spheres.len() as u32,
+            scene.lines.len() as u32,
+            scene.galaxies.len() as u32,
+        );
+        self.ensure_instance_capacity(device, queue, sphere_count.max(1));
+        self.ensure_line_capacity(device, queue, line_count.max(1));
+        self.ensure_galaxy_capacity(device, galaxy_count.max(1));
+        self.ensure_ring_capacity(device, scene.rings.len() as u32);
+        self.ensure_belt_capacity(device, scene.belt.len() as u32);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("readback"),
+        });
+        self.upload_and_encode(device, queue, &mut encoder, scene, sphere_count, line_count);
+        // 回读缓冲的行距必须是 256 的倍数（wgpu 对 copy 的对齐要求），读出来时再去掉填充
+        let row = (w as usize) * 4;
+        let pitch = row.div_ceil(256) * 256;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: (pitch * h as usize) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.color_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch as u32),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res.is_ok());
+            });
+        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        if !rx.recv().ok()? {
+            return None;
+        }
+        let raw = readback.slice(..).get_mapped_range().ok()?;
+        let data: Vec<u8> = raw
+            .chunks_exact(pitch)
+            .flat_map(|r| r[..row].iter().copied())
+            .collect();
+        drop(raw);
+        readback.unmap();
+        Some(data)
+    }
+
+    /// 把场景数据写进 GPU 缓冲并录制一次完整的场景渲染（清屏 → 各图层按序绘制）。
+    fn upload_and_encode(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &SceneData,
+        sphere_count: u32,
+        line_count: u32,
+    ) {
+        let _ = device;
+        let uniforms = Uniforms {
+            view_proj: scene.view_proj.to_cols_f32(),
+            light_ambient: [
+                scene.light_dir.x as f32,
+                scene.light_dir.y as f32,
+                scene.light_dir.z as f32,
+                scene.ambient,
+            ],
+            // 太阳在世界原点 → 相机相对位置 = -eye；w = 光速盘半径（shader 据此裁圆）
+            camera: [
+                -(scene.eye.x as f32),
+                -(scene.eye.y as f32),
+                -(scene.eye.z as f32),
+                scene.light_r as f32,
+            ],
+            screen: [
+                scene.width_px as f32,
+                scene.height_px as f32,
+                BELT_POINT_PX,
+                0.0,
+            ],
+        };
+        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        if sphere_count > 0 {
+            queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&scene.spheres));
+        }
+        if line_count > 0 {
+            queue.write_buffer(&self.line_buf, 0, bytemuck::cast_slice(&scene.lines));
+        }
+        if !scene.membrane_verts.is_empty() {
+            queue.write_buffer(
+                &self.membrane_buf,
+                0,
+                bytemuck::cast_slice(&scene.membrane_verts),
+            );
+        }
+        if !scene.light_disk_verts.is_empty() {
+            queue.write_buffer(
+                &self.light_disk_buf,
+                0,
+                bytemuck::cast_slice(&scene.light_disk_verts),
+            );
+        }
+        if !scene.galaxies.is_empty() {
+            queue.write_buffer(&self.galaxy_buf, 0, bytemuck::cast_slice(&scene.galaxies));
+        }
+        if !scene.rings.is_empty() {
+            queue.write_buffer(&self.ring_buf, 0, bytemuck::cast_slice(&scene.rings));
+        }
+        if !scene.belt.is_empty() {
+            queue.write_buffer(&self.belt_buf, 0, bytemuck::cast_slice(&scene.belt));
+        }
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("scene3d"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.color_view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: scene.clear[0] as f64,
+                        g: scene.clear[1] as f64,
+                        b: scene.clear[2] as f64,
+                        a: scene.clear[3] as f64,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        self.draw_scene(&mut pass, scene, sphere_count, line_count);
     }
 }
 
@@ -1195,80 +2089,17 @@ impl CallbackTrait for FrameCallback {
         let line_count = self.scene.lines.len() as u32;
         state.ensure_instance_capacity(device, queue, sphere_count.max(1));
         state.ensure_line_capacity(device, queue, line_count.max(1));
-
-        let uniforms = Uniforms {
-            view_proj: self.scene.view_proj.to_cols_f32(),
-            light_ambient: [
-                self.scene.light_dir.x as f32,
-                self.scene.light_dir.y as f32,
-                self.scene.light_dir.z as f32,
-                self.scene.ambient,
-            ],
-            // 太阳在世界原点 → 相机相对位置 = -eye；w = 光速盘半径（shader 据此裁圆）
-            camera: [
-                -(self.scene.eye.x as f32),
-                -(self.scene.eye.y as f32),
-                -(self.scene.eye.z as f32),
-                self.scene.light_r as f32,
-            ],
-        };
-        queue.write_buffer(&state.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-        if sphere_count > 0 {
-            queue.write_buffer(
-                &state.instance_buf,
-                0,
-                bytemuck::cast_slice(&self.scene.spheres),
-            );
-        }
-        if line_count > 0 {
-            queue.write_buffer(&state.line_buf, 0, bytemuck::cast_slice(&self.scene.lines));
-        }
-        if !self.scene.membrane_verts.is_empty() {
-            queue.write_buffer(
-                &state.membrane_buf,
-                0,
-                bytemuck::cast_slice(&self.scene.membrane_verts),
-            );
-        }
-        if !self.scene.light_disk_verts.is_empty() {
-            queue.write_buffer(
-                &state.light_disk_buf,
-                0,
-                bytemuck::cast_slice(&self.scene.light_disk_verts),
-            );
-        }
-
-        {
-            let mut pass = egui_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("scene3d"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &state.color_view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: self.scene.clear[0] as f64,
-                            g: self.scene.clear[1] as f64,
-                            b: self.scene.clear[2] as f64,
-                            a: self.scene.clear[3] as f64,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &state.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            state.draw_scene(&mut pass, &self.scene, sphere_count, line_count);
-        }
+        state.ensure_galaxy_capacity(device, self.scene.galaxies.len() as u32);
+        state.ensure_ring_capacity(device, self.scene.rings.len() as u32);
+        state.ensure_belt_capacity(device, self.scene.belt.len() as u32);
+        state.upload_and_encode(
+            device,
+            queue,
+            egui_encoder,
+            &self.scene,
+            sphere_count,
+            line_count,
+        );
         Vec::new()
     }
 

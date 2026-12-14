@@ -937,7 +937,7 @@ fn focus_body_zooms_onto_the_body() {
     let jupiter = world.body("jupiter");
     let r = rect();
     let mut app = SolarApp::new_headless();
-    app.focus_body(jupiter.pos(), r, 264.0);
+    app.focus_body(jupiter.pos());
     let c = app.camera_state();
     assert!(
         (c.fly_target - jupiter.pos()).length() < 1e-9,
@@ -977,7 +977,7 @@ fn focus_works_for_tiny_moons() {
         .expect("应有卫星");
     let r = rect();
     let mut app = SolarApp::new_headless();
-    app.focus_body(moon.pos(), r, 0.0);
+    app.focus_body(moon.pos());
     let c = app.camera_state();
     assert!(
         c.fly_dist < camera::DIST_MIN,
@@ -1013,9 +1013,8 @@ fn close_up_render_is_finite() {
 #[test]
 fn focus_keeps_sun_and_stars_big() {
     let world = World::new();
-    let r = rect();
     let mut app = SolarApp::new_headless();
-    app.focus_body(Vec3::ZERO, r, 0.0);
+    app.focus_body(Vec3::ZERO);
     let sun_dist = app.camera_state().fly_dist;
     assert!(
         sun_dist > camera::DIST_MIN && sun_dist < 0.2,
@@ -1023,7 +1022,7 @@ fn focus_keeps_sun_and_stars_big() {
     );
 
     let star = world.stars.first().expect("应有恒星");
-    app.focus_body(star.pos(), r, 0.0);
+    app.focus_body(star.pos());
     let s = app.camera_state();
     assert!((s.fly_target - star.pos()).length() < 1e-9);
     // 恒星按 1 R☉ 画，距离与太阳同量级（1 R☉ 与太阳实际半径差 <1%）
@@ -1707,9 +1706,9 @@ fn behind_camera_bodies_produce_no_hits() {
     out.textures_delta.clear();
     for h in &hits {
         assert!(
-            (h.world - eye).dot(fwd) > 0.0,
+            (h.jump.pos() - eye).dot(fwd) > 0.0,
             "命中框落在了相机后方（世界坐标 {:?}）",
-            h.world
+            h.jump.pos()
         );
     }
 }
@@ -1904,7 +1903,7 @@ fn scene_exposes_hit_targets() {
         .find(|h| h.name == earth.name)
         .unwrap_or_else(|| panic!("{} 应有命中框", earth.name));
     assert!(
-        (hit.world - earth.pos()).length() < 1e-9,
+        (hit.jump.pos() - earth.pos()).length() < 1e-9,
         "命中框指向的世界坐标应是天体本身"
     );
     assert!(!hits.is_empty());
@@ -1916,7 +1915,10 @@ fn hit_at_prefers_smaller_box() {
     let mk = |half: f32, pri: i32| draw::HitTarget {
         rect: Rect::from_center_size(egui::pos2(100.0, 100.0), egui::vec2(half * 2.0, half * 2.0)),
         marker: egui::pos2(100.0, 100.0),
-        world: Vec3::ZERO,
+        jump: crate::typeahead::Jump::Body {
+            pos: Vec3::ZERO,
+            r_au: 0.0,
+        },
         name: "x".into(),
         rgb: [255, 255, 255],
         pri,
@@ -1943,7 +1945,7 @@ fn right_click_label_jumps_to_body() {
             .iter()
             .find(|h| h.name == "地球" && !panels.iter().any(|p| p.contains(h.rect.center())))
             .expect("地球的标签应可点且不在面板下");
-        (hit.rect.center(), hit.world)
+        (hit.rect.center(), hit.jump.pos())
     };
 
     let press = |p: Pos2, down: bool| {
@@ -1991,7 +1993,7 @@ fn right_drag_still_pans() {
             .iter()
             .find(|h| h.name == "地球" && !panels.iter().any(|p| p.contains(h.rect.center())))
             .expect("地球的标签应可点");
-        (hit.rect.center(), hit.world)
+        (hit.rect.center(), hit.jump.pos())
     };
     let t0 = app.camera_state().target;
     let ft0 = app.camera_state().fly_target;
@@ -2146,7 +2148,11 @@ fn helio_and_moon_merge_behavior() {
 #[test]
 fn world_tables_from_external_json() {
     let w = World::new();
-    assert_eq!(w.bodies.len(), 12, "天体数量");
+    assert_eq!(
+        w.bodies.len(),
+        15,
+        "天体数量（太阳 + 8 行星 + 3 矮行星 + 3 小行星）"
+    );
     assert!(!w.moons.is_empty(), "卫星表为空");
     assert!(!w.stars.is_empty(), "恒星表为空");
     assert!(!crate::world::zones().is_empty(), "区域带为空");
@@ -2321,4 +2327,1522 @@ fn true_size_earth_mark_never_exceeds_sun_disk() {
     // 场景构建也应遵守同一半径（不因 min_visual 膨胀）
     let sd = draw::build_scene(&cam, &scene, &world, r, 1.0);
     assert!(!sd.spheres.is_empty());
+}
+
+/* ============================ 打字搜索（type-to-search） ============================ */
+
+fn key_event(key: egui::Key, repeat: bool) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat,
+        modifiers: Default::default(),
+    }
+}
+
+/// 敲一个字符（等价于英文键盘按下该键）。
+fn type_char(ctx: &Context, app: &mut SolarApp, t: f64, c: &str) {
+    frame_events(ctx, app, t, vec![egui::Event::Text(c.to_string())]);
+}
+
+/// 空跑若干帧，把 2 秒启动运镜跑完，免得它盖住搜索跳转的断言。
+fn settle(ctx: &Context, app: &mut SolarApp) {
+    for i in 0..160 {
+        frame_events(ctx, app, i as f64 / 60.0, Vec::new());
+    }
+}
+
+/// 按 m → a 收窄到火星，回车飞过去并贴脸。
+#[test]
+fn type_search_finds_and_flies_to_mars() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    settle(&ctx, &mut app);
+
+    type_char(&ctx, &mut app, 3.0, "m");
+    assert!(app.search_open(), "按字母应开启搜索");
+    assert_eq!(app.search_query(), Some("m"));
+    assert!(app.search_count() >= 1, "m 应该有命中");
+
+    type_char(&ctx, &mut app, 3.1, "a");
+    assert_eq!(app.search_query(), Some("ma"), "第二个字母应继续收窄");
+    assert_eq!(app.search_pick_name(), Some("火星"));
+
+    frame_events(
+        &ctx,
+        &mut app,
+        3.2,
+        vec![key_event(egui::Key::Enter, false)],
+    );
+    assert!(!app.search_open(), "回车后应退出搜索");
+
+    for i in 0..150 {
+        frame_events(&ctx, &mut app, 3.3 + i as f64 / 60.0, Vec::new());
+    }
+    let mars = World::new().body("mars").pos();
+    let cam = app.camera_state();
+    assert!(
+        (cam.target - mars).length() < 1e-3,
+        "应飞到火星: {:?} vs {mars:?}",
+        cam.target
+    );
+    assert!(cam.dist < 0.01, "应贴脸特写: dist={}", cam.dist);
+}
+
+/// 搜索里的 Esc 只退出搜索，不能顺手把窗口关了。
+#[test]
+fn type_search_esc_cancels_without_closing() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    settle(&ctx, &mut app);
+
+    type_char(&ctx, &mut app, 3.0, "s");
+    assert!(app.search_open());
+
+    let out = frame_events(
+        &ctx,
+        &mut app,
+        3.1,
+        vec![key_event(egui::Key::Escape, false)],
+    );
+    assert!(!app.search_open(), "Esc 应退出搜索");
+    let closed = out.viewport_output.values().any(|v| {
+        v.commands
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::Close))
+    });
+    assert!(!closed, "搜索中的 Esc 不能关闭窗口");
+}
+
+/// 长按会连发 Text：查询不能被灌成 "mmmm"。
+#[test]
+fn type_search_ignores_key_repeat() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    settle(&ctx, &mut app);
+
+    frame_events(
+        &ctx,
+        &mut app,
+        3.0,
+        vec![
+            egui::Event::Text("m".into()),
+            key_event(egui::Key::M, false),
+        ],
+    );
+    assert_eq!(app.search_query(), Some("m"));
+
+    frame_events(
+        &ctx,
+        &mut app,
+        3.05,
+        vec![egui::Event::Text("m".into()), key_event(egui::Key::M, true)],
+    );
+    assert_eq!(app.search_query(), Some("m"), "重复键不该追加字符");
+}
+
+/// 会让结果变空的字符被拒收，查询保持可用状态。
+#[test]
+fn type_search_rejects_dead_letter() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    settle(&ctx, &mut app);
+
+    type_char(&ctx, &mut app, 3.0, "q");
+    assert_eq!(app.search_query(), Some("q"), "q 应命中地球（diqiu）");
+    let before = app.search_count();
+
+    // qz 在全表里一个都不命中（q 之后不再出现 z），这一下必须被拒收
+    type_char(&ctx, &mut app, 3.1, "z");
+    assert_eq!(app.search_query(), Some("q"), "qz 无命中，应拒收第二个字符");
+    assert_eq!(app.search_count(), before, "拒收不该改变结果集");
+}
+
+/// 方向键换选，且换选时镜头不动。
+#[test]
+fn type_search_arrow_keys_cycle_without_moving_camera() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    settle(&ctx, &mut app);
+
+    type_char(&ctx, &mut app, 3.0, "s");
+    let n = app.search_count();
+    assert!(n >= 2, "单字母 s 应命中多条，实际 {n}");
+    let before = app.camera_state().target;
+
+    frame_events(
+        &ctx,
+        &mut app,
+        3.1,
+        vec![key_event(egui::Key::ArrowDown, false)],
+    );
+    assert_eq!(app.search_sel(), 1, "↓ 应换到第二条");
+    frame_events(
+        &ctx,
+        &mut app,
+        3.2,
+        vec![key_event(egui::Key::ArrowUp, false)],
+    );
+    assert_eq!(app.search_sel(), 0, "↑ 应换回第一条");
+
+    let after = app.camera_state().target;
+    assert!(
+        (after - before).length() < 1e-12,
+        "换选时镜头不该动: {before:?} -> {after:?}"
+    );
+}
+
+/// 搜索 HUD 也要能正常三角化（面板没画出来时最容易藏 NaN）。
+#[test]
+fn type_search_hud_tessellates() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    settle(&ctx, &mut app);
+
+    let mut out = frame_events(&ctx, &mut app, 3.0, vec![egui::Event::Text("m".into())]);
+    assert!(app.search_open());
+
+    // HUD 落在顶部中间：不压左上读数面板，也不越出画布
+    let hud = *app.panel_rects().last().expect("应有 HUD 面板");
+    assert!(
+        hud.min.x > 320.0 && hud.max.x < rect().max.x - 320.0,
+        "HUD 应居中且让开两侧面板: {hud:?}"
+    );
+    assert!(
+        hud.min.y >= 0.0 && hud.max.y < rect().height() * 0.3,
+        "HUD 应贴在顶部: {hud:?}"
+    );
+
+    let shapes = core::mem::take(&mut out.shapes);
+    let prims = ctx.tessellate(shapes, out.pixels_per_point);
+    for (i, p) in prims.iter().enumerate() {
+        assert!(p.clip_rect.is_finite(), "第 {i} 个图元 clip_rect 非有限");
+        if let egui::epaint::Primitive::Mesh(mesh) = &p.primitive {
+            for v in &mesh.vertices {
+                assert!(
+                    v.pos.x.is_finite() && v.pos.y.is_finite(),
+                    "第 {i} 个图元顶点非有限: {:?}",
+                    v.pos
+                );
+            }
+        }
+    }
+}
+
+/// 单个字母只认词首匹配：`a` 不能因为拼音里到处是 a 就命中整张表。
+///
+/// 上限放到 12：加入本星系群后，「rpy 音节首」这一档又多出
+/// `ai`（人马座矮、玉夫座矮）、`ao`（奥尔特云）与 `andromeda`（仙女座）。
+#[test]
+fn type_search_single_letter_stays_narrow() {
+    use crate::typeahead::Catalog;
+    let cat = Catalog::build(&World::new());
+
+    let a = cat.search("a");
+    let names: Vec<&str> = a.iter().map(|h| cat.entry(h.idx).name).collect();
+    assert!(
+        (2..=12).contains(&a.len()),
+        "`a` 命中数应保持在十几条以内: {names:?}"
+    );
+    assert!(
+        names.contains(&"南门二 A/B"),
+        "`a` 应命中 Alpha Centauri: {names:?}"
+    );
+    assert!(
+        names.contains(&"仙女座星系"),
+        "`a` 应命中 andromeda: {names:?}"
+    );
+    assert!(
+        !names.contains(&"地球"),
+        "`a` 不该因为 diqiu 里有个 a 就命中地球: {names:?}"
+    );
+
+    // 任何字母都得能开搜（open 靠首个字符判断成败）
+    for c in 'a'..='z' {
+        let q = c.to_string();
+        assert!(!cat.search(&q).is_empty(), "字母 `{c}` 一个都搜不到");
+    }
+}
+/// 同档位内「检索串更短」的优先：`yinhe` 是「银河系」而不是更长的「银河系中心」。
+#[test]
+fn type_search_prefers_shorter_key_within_tier() {
+    use crate::typeahead::Catalog;
+    let cat = Catalog::build(&World::new());
+    let pick = |q: &str| {
+        cat.search(q)
+            .first()
+            .map(|h| cat.entry(h.idx).name)
+            .unwrap_or_else(|| panic!("`{q}` 应有命中"))
+    };
+    assert_eq!(pick("yinhe"), "银河系");
+    assert_eq!(pick("yinhexi"), "银河系");
+    // 打全了就该给银心那一条
+    assert_eq!(pick("yinhezhongxin"), "银河系中心");
+    // 短串优先不能把原本的首选挤掉
+    assert_eq!(pick("hx"), "火星");
+    assert_eq!(pick("ma"), "火星");
+}
+
+/// 拼音首字母 / 全拼 / 英文 / 中文名四条路都要通，且高亮位置落在展示串里。
+#[test]
+fn type_search_pinyin_layers_and_highlight() {
+    use crate::typeahead::{Catalog, Field};
+    let cat = Catalog::build(&World::new());
+
+    // 首字母：hx → 火星，高亮落在两个音节的起点 h、x 上
+    let hits = cat.search("hx");
+    let first = &hits[0];
+    assert_eq!(cat.entry(first.idx).name, "火星");
+    assert_eq!(first.field, Field::Initials);
+    assert_eq!(first.display, "huo xing");
+    assert_eq!(first.spans, vec![0, 4]);
+
+    // 三个音节的首字母
+    let hwx = &cat.search("hwx")[0];
+    assert_eq!(cat.entry(hwx.idx).name, "海王星");
+    assert_eq!(hwx.field, Field::Initials);
+
+    // 全拼走「拼音」，英文名走「英文」
+    let full = &cat.search("huoxing")[0];
+    assert_eq!(cat.entry(full.idx).name, "火星");
+    assert_eq!(full.field, Field::Py);
+    assert_eq!(full.spans, vec![0, 1, 2, 4, 5, 6, 7]);
+
+    let en = &cat.search("mars")[0];
+    assert_eq!(cat.entry(en.idx).name, "火星");
+    assert_eq!(en.field, Field::En);
+
+    // 中文名（中文输入法里直接打「火星」）
+    let cn = &cat.search("火星")[0];
+    assert_eq!(cn.field, Field::Name);
+    assert_eq!(cn.spans, vec![0, 1]);
+
+    // 不管哪条路，高亮下标都得落在展示串里
+    for q in ["hx", "huo", "mars", "火星", "a", "x", "diqiu"] {
+        for h in cat.search(q) {
+            let n = h.display.chars().count();
+            assert!(!h.spans.is_empty(), "{q} 命中却没有高亮位置");
+            assert!(
+                h.spans.iter().all(|i| *i < n),
+                "{q} 的高亮越界: {:?} / {}",
+                h.spans,
+                h.display
+            );
+        }
+    }
+}
+/// 新增的北极星与北斗七星，英文名和拼音都要能直接搜到。
+#[test]
+fn type_search_finds_polaris_and_big_dipper() {
+    use crate::typeahead::Catalog;
+
+    let cat = Catalog::build(&World::new());
+    for (q, name) in [
+        ("polaris", "北极星"),
+        ("beijixing", "北极星"),
+        ("dubhe", "天枢"),
+        ("merak", "天璇"),
+        ("phecda", "天玑"),
+        ("megrez", "天权"),
+        ("alioth", "玉衡"),
+        ("mizar", "开阳"),
+        ("alkaid", "瑶光"),
+    ] {
+        let hits = cat.search(q);
+        let top = cat
+            .entry(hits.first().unwrap_or_else(|| panic!("搜不到 `{q}`")).idx)
+            .name;
+        assert_eq!(top, name, "查询 `{q}` 应命中「{name}」");
+    }
+}
+/// 中文输入法直接上屏：一个 Text 事件里的多个汉字都要进查询串。
+#[test]
+fn type_search_accepts_chinese_name() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    settle(&ctx, &mut app);
+
+    frame_events(&ctx, &mut app, 3.0, vec![egui::Event::Text("火星".into())]);
+    assert!(app.search_open());
+    assert_eq!(app.search_query(), Some("火星"));
+    assert_eq!(app.search_pick_name(), Some("火星"));
+
+    frame_events(
+        &ctx,
+        &mut app,
+        3.1,
+        vec![key_event(egui::Key::Enter, false)],
+    );
+    assert!(!app.search_open(), "回车应结束搜索");
+    assert!(app.camera_state().flying, "回车应触发飞向目标");
+}
+/// 高亮是否真的画到了正确的字母上：从 egui 的图元里把 HUD 那行取出来看颜色。
+///
+/// 比肉眼看截图更硬：`hx` 命中「拼音首字母」，HUD 那行应当是 `huo xing`，
+/// 其中 h（第 0 个字符）与 x（第 4 个字符）是暖色，其余是弱色。
+#[test]
+fn type_search_highlight_lands_on_matched_letters() {
+    use crate::app::{SUB, WARM};
+
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    settle(&ctx, &mut app);
+
+    let _ = frame_events(&ctx, &mut app, 3.0, vec![egui::Event::Text("hx".into())]);
+    assert!(app.search_open());
+    // Area 的图元落后一帧才进 shapes，再跑一帧空的把它画出来
+    let out = frame_events(&ctx, &mut app, 3.1, vec![]);
+
+    let mut rows = Vec::new();
+    collect_text(&out.shapes, &mut rows);
+    let row = rows
+        .iter()
+        .find(|(text, _)| text == "huo xing")
+        .unwrap_or_else(|| panic!("HUD 里没有 `huo xing`：{:?}", texts(&rows)));
+
+    assert_eq!(row.1[0], ('h', WARM), "h 应高亮");
+    assert_eq!(row.1[4], ('x', WARM), "x 应高亮");
+    assert_eq!(row.1[1], ('u', SUB), "u 不该高亮");
+    assert_eq!(row.1[2], ('o', SUB), "o 不该高亮");
+
+    // 原因标签也要出现在 HUD 上，且用强调色
+    let reason = rows
+        .iter()
+        .find(|(text, _)| text == "拼音首字母")
+        .expect("HUD 应标出「拼音首字母」");
+    assert_eq!(reason.1[0].1, WARM, "原因标签应为强调色");
+}
+
+/// 本星系群：拼音、英文都能搜到，命中后飞到跟前按长轴半径取景。
+#[test]
+fn type_search_finds_andromeda_and_frames_it() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    settle(&ctx, &mut app);
+
+    // 拼音首字母 `xnz`、整串拼音 `xiannv`、英文 `andromeda` 都应落到仙女座星系
+    let mut t = 5.0_f64;
+    for q in ["xnz", "xiannv", "andromeda"] {
+        for c in q.chars() {
+            t += 0.1;
+            type_char(&ctx, &mut app, t, &c.to_string());
+        }
+        assert_eq!(app.search_query(), Some(q), "查询串应累积");
+        assert_eq!(
+            app.search_pick_name(),
+            Some("仙女座星系"),
+            "`{q}` 的首选应是仙女座星系"
+        );
+        t += 0.1;
+        frame_events(&ctx, &mut app, t, vec![key_event(egui::Key::Escape, false)]);
+        assert!(!app.search_open(), "Esc 应退出搜索");
+    }
+
+    // 回车跳转：注视点应落在 M31，视距约 4.8 倍盘半径（星系取景比天体近得多，看得清旋臂）
+    type_char(&ctx, &mut app, t + 0.1, "x");
+    type_char(&ctx, &mut app, t + 0.2, "n");
+    type_char(&ctx, &mut app, t + 0.3, "z");
+    frame_events(
+        &ctx,
+        &mut app,
+        t + 0.4,
+        vec![key_event(egui::Key::Enter, false)],
+    );
+    assert!(!app.search_open());
+    for i in 0..200 {
+        frame_events(&ctx, &mut app, t + 0.5 + i as f64 / 60.0, Vec::new());
+    }
+
+    let m31 = World::new()
+        .galaxies
+        .iter()
+        .find(|g| g.name == "仙女座星系")
+        .copied()
+        .unwrap();
+    let cam = app.camera_state();
+    assert!(
+        (cam.target - m31.pos()).length() < 1e5,
+        "应飞到仙女座星系: {:?} vs {:?}",
+        cam.target,
+        m31.pos()
+    );
+    // 与 `focus_frac` 的星系取景约定一致：盘半径占画面半高 45%，即约 4.8 个盘半径开外
+    let want = cam.dist / m31.radius_au();
+    assert!(
+        (4.5..=5.0).contains(&want),
+        "视距应是盘半径的 4.8 倍左右: {want}"
+    );
+}
+
+/// 银河系：相机在盘内时不画（她只是身后的星带），离开盘面后逐渐显形。
+#[test]
+fn milky_way_disk_appears_only_after_leaving_it() {
+    let w = World::new();
+    let n = w.galaxies.len();
+    let mw = &w.milky_way;
+    let r = mw.radius_au();
+
+    // 太阳系里：只有河外星系
+    let inside = draw::visible_galaxies(&w, Vec3::ZERO);
+    assert_eq!(inside.len(), n, "盘内不应出现银河系贴片");
+
+    // 距银心 0.8R：淡入中
+    let eye = mw.pos() + Vec3::new(1.0, 0.0, 0.0) * (0.8 * r);
+    let mid = draw::visible_galaxies(&w, eye);
+    assert_eq!(mid.len(), n + 1);
+    assert_eq!(mid[n].0.name, "银河系");
+    assert!(
+        mid[n].1 > 0.1 && mid[n].1 < 0.9,
+        "0.8R 处应在淡入：{}",
+        mid[n].1
+    );
+
+    // 距银心 1.2R：完整显示
+    let eye = mw.pos() + Vec3::new(1.0, 0.0, 0.0) * (1.2 * r);
+    let out = draw::visible_galaxies(&w, eye);
+    assert_eq!(out.len(), n + 1);
+    assert!(
+        (out[n].1 - 1.0).abs() < 1e-6,
+        "1.2R 处应完全显示：{}",
+        out[n].1
+    );
+}
+
+/// 「本星系群」预设下：星系是盘面贴片（每张 6 个顶点、带盘面 uv），不再是球体；
+/// 8 个河外成员 + 银河系都在场景里。
+#[test]
+fn localgroup_scene_draws_galaxy_disks_not_spheres() {
+    let world = World::new();
+    let r = crate::app::preset_radius("localgroup").expect("应有本星系群预设");
+    let cam = Camera::from_pose(Vec3::ZERO, 0.6, 0.5, Camera::dist_for_radius(r));
+    let sd = draw::build_scene(&cam, &Scene::default(), &world, rect(), 1.0);
+
+    assert_eq!(sd.galaxies.len() % 6, 0, "每张贴片 6 个顶点");
+    let quads = sd.galaxies.len() / 6;
+    // 这一步视距（约 760 万光年）下最小的矮星系不到半像素，按设计不画贴片；
+    // 但大部分成员 + 银河系必须是以盘面贴片画的
+    assert!(
+        quads >= world.galaxies.len() - 2,
+        "应至少画出 {} 张盘，实际 {quads}",
+        world.galaxies.len() - 2
+    );
+    let mw = world.milky_way.pos();
+    // 顶点是贴片的四个角（中心 ± 轴），取每 6 个顶点的质心还原盘心
+    let has_milky_way = sd.galaxies.as_chunks::<6>().0.iter().any(|c| {
+        let mut p = cam.eye();
+        for v in c {
+            p = p + Vec3::new(
+                f64::from(v.pos[0]),
+                f64::from(v.pos[1]),
+                f64::from(v.pos[2]),
+            ) * (1.0 / 6.0);
+        }
+        // 相对坐标是 f32：7.6e9 AU 处量化步长约 500 AU，容差取 0.1 个盘半径
+        (p - mw).length() < 0.1 * world.milky_way.radius_au()
+    });
+    assert!(has_milky_way, "盘外看本星系群，银河系应以贴片出现");
+    // 贴片顶点：uv 在 ±1 的盘面坐标里，颜色是 RGB + 不透明度
+    for v in &sd.galaxies {
+        assert!(
+            v.uv[0].abs() <= 1.0 && v.uv[1].abs() <= 1.0,
+            "uv={:?}",
+            v.uv
+        );
+        assert!(
+            v.color[3] > 0.0 && v.color[3] <= 1.0,
+            "alpha={}",
+            v.color[3]
+        );
+    }
+    // 注：星表里的「银河系中心」本身仍是一个远距点源（球心离银心约 0.6 万 AU），
+    // 与星系贴片不冲突，这里不再对球体做排除。
+}
+
+/// 光速演示：光到达邻近星系时，读数里必须点名它们。
+#[test]
+fn light_reaches_nearby_galaxies() {
+    let w = World::new();
+    let year = 365.25 * 86_400.0;
+
+    // 10 万光年：还没到大麦哲伦云（16 万光年）
+    let early = draw::light_reached(&w, 1.0e5 * year);
+    assert!(!early.contains("大麦哲伦云"), "early={early}");
+
+    // 20 万光年：麦哲伦云已到，仙女座还没到
+    let magellanic = draw::light_reached(&w, 2.0e5 * year);
+    assert!(magellanic.contains("大麦哲伦云"), "{magellanic}");
+    assert!(!magellanic.contains("仙女座星系"), "{magellanic}");
+
+    // 260 万光年：仙女座这一片全部点亮（取最近 3 个，M32/M31/M110 距离相近）
+    let local_group = draw::light_reached(&w, 2.6e6 * year);
+    assert!(local_group.contains("仙女座星系"), "{local_group}");
+    assert!(!local_group.contains("三角座星系"), "{local_group}");
+
+    // 300 万光年：M33 也到了
+    let all = draw::light_reached(&w, 3.0e6 * year);
+    assert!(all.contains("三角座星系"), "{all}");
+}
+
+/// 「本星系群」预设的视距必须落在相机上限内，否则会被 clamp 到别的取景。
+#[test]
+fn localgroup_preset_fits_camera_limit() {
+    let r = crate::app::preset_radius("localgroup").expect("应有本星系群预设");
+    let dist = Camera::dist_for_radius(r);
+    assert!(
+        dist < camera::DIST_MAX,
+        "预设视距 {dist} 应小于上限 {}",
+        camera::DIST_MAX
+    );
+    // 至少要把 273 万光年的 M33 框进视野
+    assert!(r > 2.73e6 * crate::world::LY_AU);
+}
+
+/// 把一帧里所有文字图元摊平成（整行文本, 每个字符及其颜色）。
+fn collect_text(
+    shapes: &[egui::epaint::ClippedShape],
+    out: &mut Vec<(String, Vec<(char, egui::Color32)>)>,
+) {
+    for s in shapes {
+        collect_shape(&s.shape, out);
+    }
+}
+
+fn collect_shape(s: &egui::epaint::Shape, out: &mut Vec<(String, Vec<(char, egui::Color32)>)>) {
+    match s {
+        egui::epaint::Shape::Text(t) => {
+            let job = &t.galley.job;
+            let mut per_char = Vec::new();
+            for (byte, ch) in job.text.char_indices() {
+                let color = job
+                    .sections
+                    .iter()
+                    .find(|sec| sec.byte_range.start.0 <= byte && byte < sec.byte_range.end.0)
+                    .map_or(egui::Color32::PLACEHOLDER, |sec| sec.format.color);
+                per_char.push((ch, color));
+            }
+            out.push((job.text.clone(), per_char));
+        }
+        egui::epaint::Shape::Vec(v) => {
+            for inner in v {
+                collect_shape(inner, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn texts(rows: &[(String, Vec<(char, egui::Color32)>)]) -> Vec<&str> {
+    rows.iter().map(|(t, _)| t.as_str()).collect()
+}
+
+/* ============================ GPU：星系贴片着色器 ============================ */
+
+/// 最小 `block_on`：wgpu 的适配器/设备请求不需要真正的唤醒，轮询到就绪即可（带超时，免得 CI 上挂死）。
+fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    use std::task::{Context, Poll, Waker};
+    use std::time::{Duration, Instant};
+    let mut fut = Box::pin(fut);
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => return v,
+            Poll::Pending if Instant::now() > deadline => panic!("GPU 请求超时"),
+            Poll::Pending => std::thread::park_timeout(Duration::from_millis(5)),
+        }
+    }
+}
+
+/// 无头设备：有适配器就用第一个，没有（CI / 无驱动）返回 `None`，调用方跳过。
+fn headless_device() -> Option<(egui_wgpu::wgpu::Device, egui_wgpu::wgpu::Queue)> {
+    use egui_wgpu::wgpu;
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let mut adapters = block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    let adapter = adapters.pop()?;
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("headless-test"),
+        ..Default::default()
+    }))
+    .ok()?;
+    Some((device, queue))
+}
+
+/// 预览用相机：在 +X 处看向原点（屏幕右 = +Y，屏幕上 = +Z），离盘 `PREVIEW_DIST`。
+const PREVIEW_DIST: f64 = 1.0e9;
+
+/// 一张盘的贴片：长轴沿屏幕右，绕长轴倾斜 `tilt`（0 = 正视），长轴半径在屏幕上占 `r_px` 像素。
+fn preview_quad(
+    g: &crate::world::Galaxy,
+    center: Vec3,
+    r_px: f64,
+    tilt: f64,
+    height_px: f64,
+) -> render3d::GalaxyQuad {
+    let r = r_px * PREVIEW_DIST * (camera::FOV_Y * 0.5).tan() / (height_px * 0.5);
+    render3d::GalaxyQuad {
+        center,
+        radius_au: r,
+        axis_a: Vec3::new(0.0, 1.0, 0.0),
+        axis_b: Vec3::new(tilt.sin(), 0.0, tilt.cos()),
+        rgb: g.rgb,
+        shape: g.shape.id(),
+        seed: g.seed,
+        bar: g.bar,
+        detail: draw::galaxy_detail(r_px),
+        alpha: 1.0,
+    }
+}
+
+fn render_quads(
+    gpu: &mut render3d::GpuState,
+    device: &egui_wgpu::wgpu::Device,
+    queue: &egui_wgpu::wgpu::Queue,
+    size: u32,
+    quads: &[render3d::GalaxyQuad],
+) -> Vec<u8> {
+    let cam = Camera::from_pose(Vec3::ZERO, 0.0, 0.0, PREVIEW_DIST);
+    let mut sd = render3d::SceneData::new(cam.view_proj_local(1.0), cam.eye(), size, size);
+    for q in quads {
+        sd.push_galaxy(q);
+    }
+    let px = gpu
+        .render_readback(device, queue, &sd)
+        .expect("离屏回读失败");
+    assert_eq!(px.len(), (size * size * 4) as usize);
+    px
+}
+
+/// 读一个像素的亮度（0~1）。
+fn lum(px: &[u8], x: usize, y: usize, w: usize) -> f32 {
+    let i = (y * w + x) * 4;
+    (0.2126 * f32::from(px[i]) + 0.7152 * f32::from(px[i + 1]) + 0.0722 * f32::from(px[i + 2]))
+        / 255.0
+}
+
+/// 盘面与视线的夹角：`b` 是盘内的短轴单位向量，它在视线方向上的分量就是 `sin(倾角)`。
+fn tilt_of(g: &crate::world::Galaxy) -> f64 {
+    (g.axis_b.dot(g.pos().normalized())).abs().asin()
+}
+
+/// 比「背景 + `d`」亮的像素的外接框：(左, 上, 右, 下)。
+fn bright_bbox(px: &[u8], w: usize, bg: f32, d: f32) -> (usize, usize, usize, usize) {
+    let (mut l, mut t, mut r, mut b) = (w, w, 0, 0);
+    for y in 0..w {
+        for x in 0..w {
+            if lum(px, x, y, w) > bg + d {
+                l = l.min(x);
+                r = r.max(x);
+                t = t.min(y);
+                b = b.max(y);
+            }
+        }
+    }
+    (l, t, r, b)
+}
+
+fn png_crc32(data: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &b in data {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+    }
+    !c
+}
+
+/// 极简 PNG 写出（8 位 RGBA，不压缩过滤行），给目视检查预览图用。
+fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    fn chunk(out: &mut impl Write, kind: &[u8; 4], body: &[u8]) -> std::io::Result<()> {
+        out.write_all(&(body.len() as u32).to_be_bytes())?;
+        let mut buf = Vec::with_capacity(body.len() + 8);
+        buf.extend_from_slice(kind);
+        buf.extend_from_slice(body);
+        out.write_all(&buf)?;
+        out.write_all(&png_crc32(&buf).to_be_bytes())
+    }
+    let f = std::fs::File::create(path)?;
+    let mut out = std::io::BufWriter::new(f);
+    out.write_all(b"\x89PNG\r\n\x1a\n")?;
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr)?;
+    let mut raw = Vec::with_capacity((w * h * 4 + h) as usize);
+    for row in rgba.chunks_exact((w * 4) as usize) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    z.write_all(&raw)?;
+    chunk(&mut out, b"IDAT", &z.finish()?)?;
+    chunk(&mut out, b"IEND", &[])
+}
+
+/// 着色器真编译 + 真渲染：旋臂可辨、盘缘是圆的（不是方的）、倾斜后压成真实的视椭圆、
+/// 远看缩成小光斑；顺手出一张九宫格预览图 `target/galaxy_preview.png` 供目视检查。
+#[test]
+fn gpu_galaxy_disks_render() {
+    use crate::world::Galaxy;
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("无可用 GPU 适配器，跳过星系着色器测试");
+        return;
+    };
+    let w = World::new();
+    let find = |name: &str| {
+        *w.galaxies
+            .iter()
+            .find(|g| g.name == name)
+            .unwrap_or_else(|| panic!("应有 {name}"))
+    };
+    let m31: Galaxy = find("仙女座星系");
+    let mut gpu = render3d::GpuState::new(&device, egui_wgpu::wgpu::TextureFormat::Rgba8UnormSrgb);
+    let center = Vec3::ZERO;
+    let render = |gpu: &mut render3d::GpuState, quads: &[render3d::GalaxyQuad], size: u32| {
+        render_quads(gpu, &device, &queue, size, quads)
+    };
+
+    // ---- 正视：旋臂、圆盘缘、亮核 ----
+    let face = render(
+        &mut gpu,
+        &[preview_quad(&m31, center, 100.0, 0.0, 256.0)],
+        256,
+    );
+    let bg = lum(&face, 2, 2, 256);
+    let nucleus = lum(&face, 128, 128, 256);
+    assert!(nucleus > 0.9, "星系核应过曝，亮度 {nucleus}");
+    let (l, t, r, b) = bright_bbox(&face, 256, bg, 0.01);
+    assert!(
+        (r - l).abs_diff(b - t) < 20,
+        "正视的盘应近似为圆：宽 {} 高 {}",
+        r - l,
+        b - t
+    );
+    assert!(
+        (r - l) > 172 && (r - l) < 204,
+        "盘径应接近 2R（软边从 0.86R 起）：{}",
+        r - l
+    );
+    // 贴片的四角（盘面坐标 r≈1.4）必须完全透明：盘是圆的，不是方块
+    for (x, y) in [(10, 10), (245, 10), (10, 245), (245, 245)] {
+        assert!(lum(&face, x, y, 256) <= bg + 0.005, "({x},{y}) 应仍是背景");
+    }
+    // 0.5R 圆环：旋臂亮、臂间暗
+    let ring: Vec<f32> = (0..720)
+        .map(|k| {
+            let a = k as f64 * std::f64::consts::TAU / 720.0;
+            lum(
+                &face,
+                (128.0 + 50.0 * a.cos()).round() as usize,
+                (128.0 + 50.0 * a.sin()).round() as usize,
+                256,
+            )
+        })
+        .collect();
+    let lo = ring.iter().copied().fold(1.0f32, f32::min);
+    let hi = ring.iter().copied().fold(0.0f32, f32::max);
+    let mean = ring.iter().sum::<f32>() / ring.len() as f32;
+    eprintln!("正视 0.5R 圆环：lo={lo:.3} hi={hi:.3} mean={mean:.3} bg={bg:.3}");
+    assert!(
+        hi - lo > 0.8 * mean,
+        "旋臂应有明暗起伏：lo={lo} hi={hi} mean={mean}"
+    );
+
+    // ---- 倾斜：压成观测到的视椭圆（M31 约 3.17 : 1） ----
+    let tilt = tilt_of(&m31);
+    let side = render(
+        &mut gpu,
+        &[preview_quad(&m31, center, 100.0, tilt, 256.0)],
+        256,
+    );
+    let (l, t, r, b) = bright_bbox(&side, 256, bg, 0.01);
+    let (bw, bh) = ((r - l) as f64, (b - t) as f64);
+    let ratio = bh / bw;
+    eprintln!(
+        "倾斜 {:.1}°：宽 {bw} 高 {bh} 比 {ratio:.3}（应为 {}）",
+        tilt.to_degrees(),
+        tilt.cos()
+    );
+    assert!(
+        (ratio - tilt.cos()).abs() < 0.06,
+        "视椭圆轴比 {ratio} 应接近 cos(倾角) {}",
+        tilt.cos()
+    );
+    // 倾斜后核球仍亮
+    assert!(lum(&side, 128, 128, 256) > 0.9);
+
+    // ---- 远看：只剩一团有核的小光斑，但不再是球体着色 ----
+    let far = render(
+        &mut gpu,
+        &[preview_quad(&m31, center, 5.0, tilt, 256.0)],
+        256,
+    );
+    assert!(
+        lum(&far, 128, 128, 256) > bg + 0.05,
+        "远处的星系应仍是个亮点"
+    );
+    let (fl, ft, fr, fb) = bright_bbox(&far, 256, bg, 0.01);
+    assert!(
+        fr - fl < 24 && fb - ft < 24,
+        "远处的星系应缩成小光斑，实际外接框 {fl},{ft}..{fr},{fb}"
+    );
+
+    // ---- 银河系从外面看：按真实姿态倾斜（从仙女座方向看） ----
+    let mw = w.milky_way;
+    let from_m31 = (m31.pos() - mw.pos()).normalized();
+    let mw_tilt = mw.normal().dot(from_m31).abs().acos();
+    eprintln!("从仙女座方向看银河系：倾角 {:.1}°", mw_tilt.to_degrees());
+
+    // ---- 九宫格预览图 ----
+    let cell_px = 256.0;
+    let cell_au = cell_px * PREVIEW_DIST * (camera::FOV_Y * 0.5).tan() / (cell_px * 3.0 * 0.5);
+    let lmc = find("大麦哲伦云");
+    let smc = find("小麦哲伦云");
+    let m33 = find("三角座星系");
+    let m32 = find("M32");
+    let m110 = find("M110");
+    let sgr = find("人马座矮椭球星系");
+    // (星系, 倾角)；行从上到下、列从左到右
+    let grid: [(Galaxy, f64); 9] = [
+        (m31, 0.0),
+        (m31, tilt),
+        (mw, mw_tilt),
+        (lmc, 0.0),
+        (smc, 0.35),
+        (m33, 0.0),
+        (m32, 0.0),
+        (m110, 0.0),
+        (sgr, 0.0),
+    ];
+    let quads: Vec<render3d::GalaxyQuad> = grid
+        .iter()
+        .enumerate()
+        .map(|(i, (g, tilt))| {
+            let (col, row) = (i % 3, i / 3);
+            let c = Vec3::new(
+                0.0,
+                (col as f64 - 1.0) * cell_au,
+                (1.0 - row as f64) * cell_au,
+            );
+            preview_quad(g, c, 96.0, *tilt, cell_px * 3.0)
+        })
+        .collect();
+    let sheet = render(&mut gpu, &quads, 768);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("galaxy_preview.png");
+    write_png(&path, 768, 768, &sheet).expect("写预览图");
+    eprintln!("星系预览图：{}", path.display());
+}
+
+/// 太阳系在画面里就没有方位牌；不在画面里时圆牌贴在太阳系所指的画布边上，
+/// 那一侧被面板挡住时沿边缘让开。
+#[test]
+fn sun_hint_points_toward_the_solar_system() {
+    let ctx = Context::default();
+    let r = rect();
+    let hint = |target: Vec3, yaw: f64, obstacles: &[Rect]| -> Option<draw::SunHint> {
+        let cam = Camera::from_pose(target, yaw, 0.0, 1.0);
+        let mut out = None;
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(r),
+                ..Default::default()
+            },
+            |ui| {
+                out = draw::draw_sun_hint(ui.painter(), &cam, r, Vec3::ZERO, obstacles, None);
+            },
+        )
+        .textures_delta
+        .clear();
+        out
+    };
+    // 相机在太阳外侧回望：太阳在画面正中
+    assert!(
+        hint(Vec3::new(30.0, 0.0, 0.0), 0.0, &[]).is_none(),
+        "太阳在画面里时不该有方位牌"
+    );
+
+    // 相机绕到侧面：太阳在视线右侧 → 圆牌贴右边
+    let h = hint(Vec3::new(30.0, 0.0, 0.0), std::f64::consts::FRAC_PI_2, &[])
+        .expect("太阳在画面外，应有方位牌");
+    assert!(
+        h.dir.x > 0.99 && h.dir.y.abs() < 0.01,
+        "应指向右：{:?}",
+        h.dir
+    );
+    let c = h.rect.center();
+    assert!(c.x > W - 120.0, "应贴着右边：{c:?}");
+    assert!((c.y - H * 0.5).abs() < 2.0, "应在右边正中：{c:?}");
+    assert!(
+        r.contains_rect(h.rect),
+        "方位牌应完整落在画布内：{:?}",
+        h.rect
+    );
+
+    // 右半边被列表面板占着 → 让到上边或下边，不压在面板上
+    let panel = Rect::from_min_size(egui::pos2(W * 0.5, 0.0), egui::vec2(W * 0.5, H));
+    let h = hint(
+        Vec3::new(30.0, 0.0, 0.0),
+        std::f64::consts::FRAC_PI_2,
+        &[panel],
+    )
+    .expect("有面板也应有方位牌");
+    assert!(!h.rect.intersects(panel), "不该压在面板上：{:?}", h.rect);
+    assert!(
+        h.rect.center().y < H * 0.5 - 100.0 || h.rect.center().y > H * 0.5 + 100.0,
+        "应让到上边或下边：{:?}",
+        h.rect
+    );
+
+    // 太阳在相机背后（相机在太阳与注视点之间）：没有屏幕方向可言，仍然给出牌
+    let h = hint(Vec3::new(30.0, 0.0, 0.0), std::f64::consts::PI, &[])
+        .expect("太阳在背后时也应有方位牌");
+    assert!(r.contains_rect(h.rect), "{:?}", h.rect);
+
+    // 太阳在相机前方但出了画面（离注视点 1 AU，视线偏 45°）
+    let h = hint(Vec3::new(1.0, 0.0, 0.0), std::f64::consts::FRAC_PI_2, &[])
+        .expect("太阳在画面外，应有方位牌");
+    assert!(h.dir.x > 0.6, "应指向右下/右上侧：{:?}", h.dir);
+}
+
+/// `pose_for_offset`：绕注视点转过去后，另一个点落在指定的屏幕位置上，距离不变。
+#[test]
+fn pose_for_offset_keeps_both_in_view() {
+    let aspect = f64::from(W) / f64::from(H);
+    // (注视点, 相机距离)。离太阳 1 AU 的注视点必须用比 1 AU 近的距离：
+    // 否则从以它为球心的球面上看，太阳永远在视轴 11° 以内，到不了屏幕边缘
+    let cases = [
+        (Vec3::new(30.0, 5.0, -2.0), 5.0),
+        (Vec3::new(1.0, 0.0, 0.0), 0.5),
+        (Vec3::new(1.0e5, -2.0e5, 3.0e4), 5.0),
+    ];
+    let offsets: [(f64, f64); 4] = [(0.6, 0.0), (-0.5, 0.4), (0.0, -0.6), (0.3, 0.9)];
+    for (target, dist) in cases {
+        for ndc in offsets {
+            let cam = Camera::from_pose(target, 0.7, 0.3, dist);
+            let want = egui::vec2(ndc.0 as f32, ndc.1 as f32);
+            let (yaw, pitch) = cam
+                .pose_for_offset(Vec3::ZERO, want, aspect)
+                .unwrap_or_else(|| panic!("{target:?} ndc {ndc:?} 应有解"));
+            let turned = Camera::from_pose(target, yaw, pitch, cam.dist);
+            assert_eq!(turned.dist, cam.dist, "距离不变");
+            let p = turned
+                .project_raw(Vec3::ZERO, &rect())
+                .expect("转向后太阳应在相机前方");
+            let (gx, gy) = (
+                (f64::from(p.x) / f64::from(W)) * 2.0 - 1.0,
+                1.0 - (f64::from(p.y) / f64::from(H)) * 2.0,
+            );
+            let err = ((gx - ndc.0).powi(2) + (gy - ndc.1).powi(2)).sqrt();
+            assert!(
+                err < 0.01,
+                "{:?}：太阳应落在 {:?}，实际 ({gx:.3}, {gy:.3})",
+                target,
+                ndc
+            );
+        }
+    }
+    // 注视点就是太阳：没有「转到哪」可言
+    let cam = Camera::from_pose(Vec3::ZERO, 0.7, 0.3, 5.0);
+    assert!(
+        cam.pose_for_offset(Vec3::ZERO, egui::vec2(0.5, 0.0), aspect)
+            .is_none()
+    );
+}
+
+/// 飞到别的恒星后太阳系不在画面里 → 出现方位牌；点它 = 绕注视点转向：
+/// 太阳系进画面、注视点和距离都不变、方位牌随之消失。
+#[test]
+fn clicking_sun_hint_turns_toward_the_solar_system() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    let world = World::new();
+    let proxima = *world
+        .stars
+        .iter()
+        .find(|s| s.name == "比邻星")
+        .expect("应有比邻星");
+    app.focus_at(proxima.pos(), crate::world::STAR_RADIUS_AU);
+    let mut t = 0.0;
+    let mut step = |app: &mut SolarApp, mut events: Vec<egui::Event>, n: usize| {
+        for _ in 0..n {
+            t += 1.0 / 60.0;
+            frame_events(&ctx, app, t, std::mem::take(&mut events));
+        }
+    };
+    step(&mut app, Vec::new(), 600);
+
+    // 相机保留原来的观察角，太阳系可能碰巧在画面里：不在画面里时拖一下再找
+    let start = rect().center();
+    let mut hint = None;
+    for _ in 0..6 {
+        if let Some(h) = app.sun_hint() {
+            hint = Some(h);
+            break;
+        }
+        step(&mut app, vec![egui::Event::PointerMoved(start)], 1);
+        step(&mut app, press_at(start), 1);
+        step(
+            &mut app,
+            vec![egui::Event::PointerMoved(start + Vec2::new(260.0, 0.0))],
+            2,
+        );
+        step(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: start + Vec2::new(260.0, 0.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+            30,
+        );
+    }
+    let hint = hint.expect("在比邻星旁应有太阳系方位牌");
+    let cam = app.camera_state();
+    let sun_on_screen = |cam: &Camera| {
+        cam.project_raw(Vec3::ZERO, &rect())
+            .is_some_and(|p| rect().contains(p))
+    };
+    assert!(!sun_on_screen(&cam), "前提：太阳系不在画面里");
+
+    let p = hint.rect.center();
+    step(&mut app, vec![egui::Event::PointerMoved(p)], 1);
+    step(&mut app, press_at(p), 1);
+    step(
+        &mut app,
+        vec![egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }],
+        90,
+    );
+
+    let after = app.camera_state();
+    assert!(sun_on_screen(&after), "点方位牌后太阳系应在画面里");
+    assert!(after.target.distance(cam.target) < 1e-9, "注视点不变");
+    assert!((after.dist / cam.dist - 1.0).abs() < 1e-9, "距离不变");
+    // 注视对象仍在屏幕中心
+    let c = after
+        .project_raw(cam.target, &rect())
+        .expect("注视对象应在画面里");
+    assert!((c - rect().center()).length() < 1.0, "{c:?}");
+    assert!(app.sun_hint().is_none(), "太阳系进了画面，方位牌应消失");
+}
+
+/* ============================ 行星环 ============================ */
+
+/// 土星环是真半径还是"两圈线"的老样子：内外缘、8 条环带、卡西尼缝的稀薄程度、
+/// 环面法线跟着极轴走（相对黄道倾斜 26.73°）。
+#[test]
+fn saturn_ring_uses_real_band_radii() {
+    let w = World::new();
+    let saturn = w.body("saturn");
+    let ring = saturn.ring.expect("土星应有环");
+
+    // 真实环缘：D 环内缘 66,900 km，F 环外缘 140,210 km
+    assert!((ring.r_in_km - 66_900.0).abs() < 1.0, "{}", ring.r_in_km);
+    assert!((ring.r_out_km - 140_210.0).abs() < 1.0, "{}", ring.r_out_km);
+    // 相对本体（平均半径 58,232 km）：1.149 R ~ 2.407 R
+    let r = saturn.rkm;
+    assert!((ring.r_in_km / r - 1.149).abs() < 0.002);
+    assert!((ring.r_out_km / r - 2.407).abs() < 0.002);
+    // 若改用赤道半径 60,268 km，则是 1.11~2.33 R——两条口径都对得上文献
+    assert!((ring.r_in_km / 60_268.0 - 1.11).abs() < 0.01);
+    assert!((ring.r_out_km / 60_268.0 - 2.33).abs() < 0.01);
+
+    assert_eq!(ring.bands.len(), 8, "D/C/B/卡西尼缝/A 内/A 外/A 缘/F");
+    // 环带依次向外、互不重叠
+    for pair in ring.bands.windows(2) {
+        assert!(
+            pair[0].r1_km <= pair[1].r0_km + 1.0,
+            "{:?} 与 {:?} 顺序或重叠不对",
+            pair[0],
+            pair[1]
+        );
+    }
+    // B 环最厚、卡西尼缝最稀薄（两者差一个数量级以上）
+    let b_op = ring.bands[2].opacity;
+    let gap_op = ring.bands[3].opacity;
+    assert!((ring.bands[2].r0_km..=ring.bands[2].r1_km).contains(&108_000.0));
+    assert!(b_op > 0.8, "B 环不透明度 {b_op}");
+    assert!(gap_op < 0.06, "卡西尼缝不透明度 {gap_op}");
+    let max_op = ring.bands.iter().fold(0.0f32, |m, b| m.max(b.opacity));
+    assert_eq!(max_op, b_op, "最亮的应是 B 环");
+    // 恩克缝：A 环被 [133589, 133914] 切开
+    let encke = ring.bands[4].r1_km;
+    assert!((encke - 133_589.0).abs() < 1.0);
+
+    // 环面法线 = 土星北极（IAU 极轴 RA 40.589°, Dec 83.537°）。
+    // 黄道系下它离北黄极 28.05°：自转轴相对轨道面倾斜 26.73°，而土星轨道本身斜 2.49°。
+    let tilt = ring.normal().dot(Vec3::Z).abs().acos().to_degrees();
+    assert!((tilt - 28.05).abs() < 0.6, "环面倾角 {tilt}°");
+
+    // 天王星：6 条窄环，且环面几乎躺在黄道面里（自转轴倾角 97.77°）
+    let u = w.body("uranus").ring.expect("天王星应有环");
+    assert_eq!(u.bands.len(), 6);
+    assert!((u.r_in_km - 41_837.0).abs() < 1.0);
+    assert!((u.r_out_km - 51_149.0).abs() < 1.0);
+    for b in u.bands {
+        assert!(b.r1_km - b.r0_km < 80.0, "天王星环都是窄环");
+    }
+    let u_tilt = u.normal().dot(Vec3::Z).abs().acos().to_degrees();
+    assert!((u_tilt - 82.2).abs() < 3.0, "天王星环面倾角 {u_tilt}°");
+
+    // 只有这两颗带环，别的一律 None（岩质行星与矮行星没有）
+    for b in &w.bodies {
+        let has = matches!(b.id, "saturn" | "uranus");
+        assert_eq!(b.ring.is_some(), has, "{} 的环状态不对", b.name);
+    }
+}
+
+/// 环的顶点数要跟环带数、段数对得上，且半径真的落在真实公里数上（不是 2.25R 的假环）。
+#[test]
+fn ring_geometry_matches_band_radii() {
+    let w = World::new();
+    let saturn = w.body("saturn");
+    let ring = saturn.ring.expect("土星应有环");
+    let cam = Camera::from_pose(saturn.pos(), 0.0, 20.0_f64.to_radians(), 0.02);
+    let scene = Scene::default();
+    let sd = draw::build_scene(&cam, &scene, &w, rect(), 1.0);
+    assert!(!sd.rings.is_empty(), "近看土星应有环带顶点");
+
+    // 顶点到土星中心的距离（AU）→ 公里，应落在真实环带的并集里
+    let km = crate::world::AU_KM;
+    // 环顶点是**相机相对**坐标，先减掉土星中心在相机系里的位置
+    let c = saturn.pos() - cam.eye();
+    let center = c.to_f32();
+    // 这个视角下天王星的环也在画面里（离土星十来 AU），只看离土星 0.01 AU 内的顶点
+    let near: Vec<&render3d::RingVertex> = sd
+        .rings
+        .iter()
+        .filter(|v| {
+            Vec3::new(
+                f64::from(v.pos[0] - center[0]),
+                f64::from(v.pos[1] - center[1]),
+                f64::from(v.pos[2] - center[2]),
+            )
+            .length()
+                < 0.01
+        })
+        .collect();
+    let mut hit = 0usize;
+    for v in near {
+        let d = Vec3::new(
+            f64::from(v.pos[0] - center[0]),
+            f64::from(v.pos[1] - center[1]),
+            f64::from(v.pos[2] - center[2]),
+        )
+        .length()
+            * km;
+        let inside = ring
+            .bands
+            .iter()
+            .any(|b| (b.r0_km - 1.0..=b.r1_km + 1.0).contains(&d));
+        assert!(inside, "顶点日心距 {d} km 不在任何环带里");
+        hit += 1;
+    }
+    eprintln!("土星环顶点 {} 个，全部落在真实环带内", hit);
+    // 8 条环带 × 段数（外缘 40 px 走 64 段档）× 6 顶点
+    assert!(
+        hit == 8 * 64 * 6 || hit == 8 * 128 * 6,
+        "顶点数应为 8 条环带 × 64/128 段 × 6：{hit}"
+    );
+
+    // 远看（外缘不到 2 px）整圈丢掉，别在远景里糊一团
+    let far = Camera::from_pose(saturn.pos(), 0.0, 20.0_f64.to_radians(), 3.0);
+    let sd_far = draw::build_scene(&far, &scene, &w, rect(), 1.0);
+    assert!(sd_far.rings.is_empty(), "远景不该还画环带顶点");
+}
+
+/* ============================ 小行星带 ============================ */
+
+/// 4 万粒的分布：日距在 2.06~3.28 AU、峰值 2.75、柯克伍德空隙真的稀、
+/// 偏心率与倾角量级对得上观测（e 中位 0.14、i 中位 9.5°）。
+#[test]
+fn asteroid_belt_matches_observed_distribution() {
+    let w = World::new();
+    let p = crate::world::belt_params();
+    assert_eq!(p.count, 40_000);
+    assert_eq!(w.belt.len(), 40_000);
+
+    assert!((p.a_min_au - 2.06).abs() < 1e-9);
+    assert!((p.a_max_au - 3.28).abs() < 1e-9);
+    assert_eq!(p.kirkwood.len(), 5, "主带五条主要共振缝");
+
+    // 每粒都在合理空间里：r ≤ a_max(1+e_max)，|z|/r ≤ sin(i_max)
+    let r_max = p.a_max_au * (1.0 + p.e_max);
+    let z_max = p.i_max_deg.to_radians().sin();
+    for b in &w.belt {
+        let r = b.pos.length();
+        assert!(r > 1.0 && r < r_max + 0.01, "日心距 {r} 越界");
+        assert!((b.pos.z / r).abs() <= z_max + 1e-3, "倾角越界");
+        assert!((0.4..=1.0).contains(&b.brightness));
+        assert!(b.a_au >= p.a_min_au as f32 - 1e-4 && b.a_au <= p.a_max_au as f32 + 1e-4);
+    }
+
+    // 半长轴直方图：峰值在 2.75 附近，两条空隙（2.50、2.96）明显稀疏
+    let bin = |lo: f64, hi: f64| {
+        w.belt
+            .iter()
+            .filter(|b| (lo..hi).contains(&f64::from(b.a_au)))
+            .count()
+    };
+    let peak = bin(2.65, 2.85);
+    let inner = bin(2.30, 2.45);
+    let gap_25 = bin(2.485, 2.520);
+    let gap_30 = bin(2.94, 2.98);
+    let shoulder = bin(2.55, 2.60);
+    eprintln!(
+        "半长轴分布：峰区 {peak}，2.55~2.60 {shoulder}，2.30~2.45 {inner}，2.50 缝 {gap_25}，2.96 缝 {gap_30}"
+    );
+    assert!(peak > shoulder, "峰应在 2.75：{peak} vs {shoulder}");
+    assert!(
+        gap_25 * 4 < shoulder,
+        "2.50 AU 的 3:1 共振缝应至少稀四倍：{gap_25} vs {shoulder}"
+    );
+    assert!(
+        gap_30 * 4 < shoulder,
+        "2.96 AU 的 5:2 共振缝应至少稀四倍：{gap_30} vs {shoulder}"
+    );
+    assert!(inner < peak, "内缘应比峰区稀：{inner} vs {peak}");
+
+    // 三条具名小行星在册，且走的是「小行星」分类
+    for (id, name) in [
+        ("vesta", "灶神星"),
+        ("pallas", "智神星"),
+        ("hygiea", "健神星"),
+    ] {
+        let b = w.body(id);
+        assert_eq!(b.name, name);
+        assert_eq!(b.cat, crate::world::Cat::Asteroid);
+        assert!(b.ring.is_none());
+    }
+    // 谷神星仍是矮行星（不是小行星分类）
+    assert_eq!(w.body("ceres").cat, crate::world::Cat::Dwarf);
+}
+
+/// 小行星带在屏幕上是个环带而不是白斑：只在主带角径够大时才下发点，
+/// 且点全部落在真实日距范围内。
+#[test]
+fn asteroid_belt_draws_as_points_at_mid_zoom() {
+    let w = World::new();
+    let scene = Scene::default();
+    // 从黄道上方 4 AU 处看太阳系：主带 2.6 AU 在屏幕上约 100 px
+    let cam = Camera::from_pose(Vec3::ZERO, 0.0, 50.0_f64.to_radians(), 4.0);
+    let sd = draw::build_scene(&cam, &scene, &w, rect(), 1.0);
+    assert!(!sd.belt.is_empty(), "中景应有小行星带点");
+    eprintln!("小行星带下发 {} 粒", sd.belt.len());
+    assert!(sd.belt.len() >= 30_000, "这个视角不该抽稀");
+
+    // 全部点都在带子里（相机相对坐标加回相机位置后 1.3~4.5 AU）
+    for v in &sd.belt {
+        let r = Vec3::new(
+            f64::from(v.pos_bright[0]),
+            f64::from(v.pos_bright[1]),
+            f64::from(v.pos_bright[2]),
+        ) + cam.eye();
+        let r = r.length();
+        assert!((1.3..4.5).contains(&r), "点越界：{r} AU");
+    }
+
+    // 远看整个太阳系（400 AU 视场）：主带不到 6 px，点全部撤掉
+    let far = Camera::from_pose(Vec3::ZERO, 0.0, 50.0_f64.to_radians(), 400.0);
+    let sd_far = draw::build_scene(&far, &scene, &w, rect(), 1.0);
+    assert!(sd_far.belt.is_empty(), "远景不该画 4 万个点");
+
+    // 近看（1 AU 视场）：仍然有点（带子铺满画面）
+    let near = Camera::from_pose(Vec3::ZERO, 0.0, 50.0_f64.to_radians(), 1.0);
+    let sd_near = draw::build_scene(&near, &scene, &w, rect(), 1.0);
+    assert!(!sd_near.belt.is_empty());
+}
+
+/// 真编译 + 真渲染环带着色器：正对环面看，B 环最亮、卡西尼缝几乎透明、
+/// 环外是干净背景——三条一起才能排掉「画了个实心圆盘」的错法。
+#[test]
+fn gpu_saturn_ring_renders_band_structure() {
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("无可用 GPU 适配器，跳过环带着色器测试");
+        return;
+    };
+    let w = World::new();
+    let saturn = w.body("saturn");
+    let ring = saturn.ring.expect("土星应有环");
+    let km = crate::world::AU_KM;
+
+    // 相机放在环面法线方向上：看到的是一个正圆环，径向剖面才好读
+    let n = ring.normal();
+    let cam = Camera::from_pose(saturn.pos(), n.y.atan2(n.x), n.z.asin(), 0.004);
+    let side = 256.0f32;
+    let r = Rect::from_min_size(Pos2::ZERO, Vec2::new(side, side));
+    let scene = Scene {
+        show_sky: false,
+        show_orbits: false,
+        show_moons: false,
+        show_membrane: false,
+        ..Default::default()
+    };
+    let sd = draw::build_scene(&cam, &scene, &w, r, 1.0);
+    assert!(!sd.rings.is_empty(), "正对环面应下发了环带顶点");
+
+    let mut gpu = render3d::GpuState::new(&device, egui_wgpu::wgpu::TextureFormat::Rgba8UnormSrgb);
+    let px = gpu
+        .render_readback(&device, &queue, &sd)
+        .expect("离屏回读失败");
+    let wpx = sd.width_px as usize;
+    assert_eq!(px.len(), wpx * wpx * 4);
+    let bg = lum(&px, 2, 2, wpx);
+
+    // 半径(km) → 屏幕像素：投影环面上的一点，取整到像素
+    let at = |r_km: f64| -> (usize, usize) {
+        let p = saturn.pos() + ring.axis_a() * (r_km / km);
+        let s = cam.project_raw(p, &r).expect("环上一点应在画面里");
+        (
+            s.x.round().clamp(0.0, side - 1.0) as usize,
+            s.y.round().clamp(0.0, side - 1.0) as usize,
+        )
+    };
+    let b_ring = lum(&px, at(104_000.0).0, at(104_000.0).1, wpx); // B 环中部
+    let (gx, gy) = at(119_875.0); // 卡西尼缝正中
+    let gap = lum(&px, gx, gy, wpx);
+    let (ax, ay) = at(128_000.0); // A 环
+    let a_ring = lum(&px, ax, ay, wpx);
+    let (ox, oy) = at(150_000.0); // 环外（F 环之外）
+    let outside = lum(&px, ox, oy, wpx);
+    eprintln!("B={b_ring:.3} 卡西尼缝={gap:.3} A={a_ring:.3} 环外={outside:.3} bg={bg:.3}");
+
+    // 这个几何下阳光几乎擦着环面（cos_i ≈ 0.1），整圈都偏暗，所以看**相对**反差：
+    assert!(
+        b_ring > gap * 1.10,
+        "B 环应明显亮过卡西尼缝：{b_ring} vs {gap}"
+    );
+    assert!(
+        a_ring > gap * 1.05,
+        "A 环也应亮过卡西尼缝：{a_ring} vs {gap}"
+    );
+    // C 环（不透明度 0.10）比 B 环暗
+    let (cx0, cy0) = at(80_000.0);
+    let c_ring = lum(&px, cx0, cy0, wpx);
+    assert!(c_ring < b_ring, "C 环应比 B 环暗：{c_ring} vs {b_ring}");
+    assert!(
+        (outside - bg).abs() < 0.02,
+        "环外应是干净背景：{outside} vs {bg}"
+    );
+
+    // 环带在屏幕上确实是个圆：沿四个方向同半径取点，亮度应接近（±0.06）
+    let (cx, cy) = at(104_000.0);
+    let (ccx, ccy) = {
+        let s = cam.project_raw(saturn.pos(), &r).expect("土星应在画面里");
+        (s.x, s.y)
+    };
+    let rad = ((cx as f32 - ccx).hypot(cy as f32 - ccy)).max(1.0);
+    for k in 0..8 {
+        let ang = k as f32 * std::f32::consts::TAU / 8.0;
+        let (x, y) = (
+            (ccx + rad * ang.cos()).round() as usize,
+            (ccy + rad * ang.sin()).round() as usize,
+        );
+        let v = lum(&px, x, y, wpx);
+        assert!(
+            (v - b_ring).abs() < 0.10,
+            "{k} 方向 {v} 与 B 环 {b_ring} 差太多——环不是圆的？"
+        );
+    }
+
+    // 目视检查用的预览图：视线与环面成 27°（土星环的经典视角）
+    let view_dir =
+        (n * 63f64.to_radians().cos() + ring.axis_a() * 63f64.to_radians().sin()).normalized();
+    let side = 512.0f32;
+    let r2 = Rect::from_min_size(Pos2::ZERO, Vec2::new(side, side));
+    let look = Camera::from_pose(
+        saturn.pos(),
+        view_dir.y.atan2(view_dir.x),
+        view_dir.z.asin(),
+        0.006,
+    );
+    let sd2 = draw::build_scene(&look, &scene, &w, r2, 1.0);
+    let sheet = gpu
+        .render_readback(&device, &queue, &sd2)
+        .expect("离屏回读失败");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("saturn_ring_preview.png");
+    write_png(&path, 512, 512, &sheet).expect("写预览图");
+    eprintln!("土星环预览图：{}", path.display());
+}
+
+/// 真编译 + 真渲染小行星带点管线：点画出来了、不是糊满整屏，相机背后的点不炸。
+#[test]
+fn gpu_asteroid_belt_renders_points() {
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("无可用 GPU 适配器，跳过小行星带着色器测试");
+        return;
+    };
+    let w = World::new();
+    let scene = Scene {
+        show_sky: false,
+        show_orbits: false,
+        show_moons: false,
+        show_membrane: false,
+        ..Default::default()
+    };
+    // 从黄道面内 3.5 AU 处看主带：带子在屏幕上是条斜著的弧
+    let cam = Camera::from_pose(Vec3::ZERO, 0.0, 12.0_f64.to_radians(), 3.5);
+    let side = 256.0f32;
+    let r = Rect::from_min_size(Pos2::ZERO, Vec2::new(side, side));
+    let sd = draw::build_scene(&cam, &scene, &w, r, 1.0);
+    assert!(!sd.belt.is_empty(), "应有小行星带点");
+    let mut gpu = render3d::GpuState::new(&device, egui_wgpu::wgpu::TextureFormat::Rgba8UnormSrgb);
+    let px = gpu
+        .render_readback(&device, &queue, &sd)
+        .expect("离屏回读失败");
+    let wpx = sd.width_px as usize;
+    let bg = lum(&px, 2, 2, wpx);
+    let mut lit = 0usize;
+    for y in 0..wpx {
+        for x in 0..wpx {
+            if lum(&px, x, y, wpx) > bg + 0.01 {
+                lit += 1;
+            }
+        }
+    }
+    let frac = lit as f64 / (wpx * wpx) as f64;
+    eprintln!("小行星带点亮像素 {lit}（{:.1}%）", frac * 100.0);
+    assert!(lit > 200, "应该真的画出点来：{lit}");
+    assert!(frac < 0.75, "不该糊满整屏：{:.1}%", frac * 100.0);
+
+    // 相机背后的点：不炸、不画
+    let behind = Camera::from_pose(Vec3::new(200.0, 0.0, 0.0), 0.0, 0.0, 2.0);
+    let sd_b = draw::build_scene(&behind, &scene, &w, r, 1.0);
+    let _ = gpu.render_readback(&device, &queue, &sd_b);
+
+    // 目视检查用的预览图：小行星带预设的取景（视野半径 3.6 AU，俯视 25°）
+    let side = 512.0f32;
+    let r2 = Rect::from_min_size(Pos2::ZERO, Vec2::new(side, side));
+    let look = Camera::from_pose(
+        Vec3::ZERO,
+        0.0,
+        25.0_f64.to_radians(),
+        Camera::dist_for_radius(3.6),
+    );
+    let sd2 = draw::build_scene(&look, &scene, &w, r2, 1.0);
+    let sheet = gpu
+        .render_readback(&device, &queue, &sd2)
+        .expect("离屏回读失败");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("belt_preview.png");
+    write_png(&path, 512, 512, &sheet).expect("写预览图");
+    eprintln!("小行星带预览图：{}", path.display());
 }

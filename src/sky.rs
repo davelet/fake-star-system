@@ -28,6 +28,8 @@ pub struct SkyStar {
     pub r: f32,
     pub alpha: u8,
     pub rgb: [u8; 3],
+    /// 向假想「银河带」聚集的权重（0~1）。相机离开银河系后带内星点按它变暗。
+    pub band: f32,
 }
 
 /// 银河带的柔光斑（半径按画布短边归一化）
@@ -235,5 +237,6 @@ fn make_star(rng: &mut Rng, u: f32, v: f32, w: f32) -> SkyStar {
         r,
         alpha: alpha.clamp(1.0, 255.0) as u8,
         rgb,
+        band: w,
     }
 }
