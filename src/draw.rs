@@ -35,6 +35,9 @@ const MEMBRANE_MIN_DIST_AU: f64 = 0.05;
 const ORBIT_ALPHA: f32 = 0.28;
 /// 卫星轨道比行星轨道更淡（尺度小、挤在母星附近，太亮会糊成一团）。
 const MOON_ORBIT_ALPHA: f32 = 0.16;
+
+/// 系外行星轨道：比卫星轨道稍淡——一个系统里常有五六条
+const EXO_ORBIT_ALPHA: f32 = 0.13;
 /// 绕日探测器轨道（如帕克）：既非行星也非卫星，用独立透明度。
 const PROBE_ORBIT_ALPHA: f32 = 0.22;
 
@@ -587,6 +590,18 @@ pub struct Scene {
     pub show_orbits: bool,
     pub show_labels: bool,
     pub show_moons: bool,
+    /// 系外行星（默认开启）：绕其他恒星的行星，球体与轨道都由这个开关控制
+    pub show_exoplanets: bool,
+    /// 恒星（默认开启）：包括远处地标；关掉只剩太阳系和星系
+    pub show_stars: bool,
+    /// 探测器（默认开启）：点目标，标记加标签
+    pub show_probes: bool,
+    /// 恒星/系外行星的距离上限（光年）：只画更近的，`f64::INFINITY` = 全部
+    pub star_max_ly: f64,
+    /// 系外行星只保留宜居带（默认关 = 全部）
+    pub exo_hz_only: bool,
+    /// 标签密度：只放 `pri <= label_pri` 的标签（99 = 全部）
+    pub label_pri: i32,
     /// 黄道膜（默认开启）：几乎透明的黄道平面，穿越时有薄纱感
     pub show_membrane: bool,
     /// 观赏模式开关（D1 默认关 = 真实大小）。false 时给亚像素天体加最小视觉尺寸。
@@ -597,6 +612,9 @@ pub struct Scene {
     pub light_follow: bool,
     /// 暂停光行推进（光膜保持显示，只是不再扩大）
     pub light_paused: bool,
+    /// 纯净地图模式（Tab 切换）：隐藏一切 2D 叠加——标签、提示气泡、坐标系、
+    /// 区域带文字；面板/比例尺/搜索 HUD 由应用层一并收起。3D 地图本体照常绘制。
+    pub clean_map: bool,
 }
 
 impl Default for Scene {
@@ -606,13 +624,40 @@ impl Default for Scene {
             show_orbits: true,
             show_labels: true,
             show_moons: true,
+            show_exoplanets: true,
+            show_stars: true,
+            show_probes: true,
+            star_max_ly: f64::INFINITY,
+            exo_hz_only: false,
+            label_pri: 99,
             show_membrane: true,
             true_size: true,
             light_on: false,
             light_t: 0.0,
             light_follow: false,
             light_paused: false,
+            clean_map: false,
         }
+    }
+}
+
+/// 过滤/标签的判定集中在这里：绘制、拾取、天体列表三处共用同一套规则，
+/// 免得出现「列表里有、画面上没有」这种对不上的情况。
+impl Scene {
+    /// 这颗恒星画不画：总开关 + 距离上限。
+    pub fn star_visible(&self, s: &crate::world::Star) -> bool {
+        self.show_stars && s.d_ly <= self.star_max_ly
+    }
+
+    /// 这颗系外行星画不画：系外行星开关 + 宜居带筛选 + 跟着母星的距离上限。
+    pub fn exo_visible(&self, p: &crate::world::ExoPlanet) -> bool {
+        self.show_exoplanets && (!self.exo_hz_only || p.hz) && p.parent_ly <= self.star_max_ly
+    }
+
+    /// 这个优先级的标签放不放：`show_labels` 是总开关，`label_pri` 是密度，
+    /// 纯净地图模式下一律不放。
+    pub fn label_ok(&self, pri: i32) -> bool {
+        !self.clean_map && self.show_labels && pri <= self.label_pri
     }
 }
 
@@ -879,8 +924,35 @@ pub fn build_scene(
         }
     }
 
+    // ---- 系外行星（绕其他恒星；与卫星同一套画法，中心是母星）----
+    if scene.show_exoplanets {
+        for p in &world.exoplanets {
+            if !scene.exo_visible(p) {
+                continue;
+            }
+            let pos = p.pos();
+            let dist_cam = pos.distance(camera.eye());
+            let r_true = p.rkm / crate::world::AU_KM;
+            let r_vis = if scene.true_size {
+                r_true
+            } else {
+                r_true.max(min_visual_radius_au(dist_cam, height_pts, 1.8))
+            };
+            sd.push_sphere_styled(pos, r_vis, p.rgb, 0.0, moon_style(p.name));
+
+            if scene.show_orbits {
+                let r_px = orbit_px_radius(p.a, camera, rect);
+                if (ORBIT_DRAW_MIN_PX..=ORBIT_DRAW_MAX_PX).contains(&r_px) {
+                    let pts =
+                        moon_orbit_points_step(p.a, p.elem, p.parent_pos, camera, rect, 3.0, 360);
+                    sd.push_polyline(&pts, p.rgb, EXO_ORBIT_ALPHA);
+                }
+            }
+        }
+    }
+
     // ---- 探测器（小球，标记主要靠标签）----
-    for pr in &world.probes {
+    for pr in world.probes.iter().filter(|_| scene.show_probes) {
         let pos = pr.pos();
         let dist_cam = pos.distance(camera.eye());
         let r = min_visual_radius_au(dist_cam, height_pts, 1.2).max(1e-8);
@@ -889,6 +961,9 @@ pub fn build_scene(
 
     // ---- 恒星（真实距离，自发光）----
     for s in &world.stars {
+        if !scene.star_visible(s) {
+            continue;
+        }
         let pos = s.pos();
         let dist_cam = pos.distance(camera.eye());
         // 恒星没有半径数据：按 1 R☉ 画，贴脸看时才有实体（远处仍由最小可视半径兜底）
@@ -1043,20 +1118,22 @@ fn moon_orbit_points(
     camera: &Camera,
     rect: Rect,
 ) -> Vec<Vec3> {
-    moon_orbit_points_step(m, parent, camera, rect, 3.0, 360)
+    moon_orbit_points_step(m.a, m.elem, parent, camera, rect, 3.0, 360)
 }
 
+/// 绕母心的轨道折线（卫星与系外行星共用）：`a` 为半长轴（AU），`elem` 为局部轨道要素。
 fn moon_orbit_points_step(
-    m: &crate::world::Moon,
+    a: f64,
+    elem: Option<crate::world::Elements>,
     parent: Vec3,
     camera: &Camera,
     rect: Rect,
     step_px: f64,
     max_segs: usize,
 ) -> Vec<Vec3> {
-    let r_px = orbit_px_radius(m.a, camera, rect);
+    let r_px = orbit_px_radius(a, camera, rect);
     let segs = ((TAU * r_px / step_px) as usize).clamp(64, max_segs.max(64));
-    match m.elem {
+    match elem {
         Some(e) => e
             .sample_orbit(segs, crate::world::now_days())
             .into_iter()
@@ -1064,8 +1141,8 @@ fn moon_orbit_points_step(
             .collect(),
         None => (0..=segs)
             .map(|i| {
-                let a = i as f64 / segs as f64 * TAU;
-                parent + Vec3::new(m.a * a.cos(), m.a * a.sin(), 0.0)
+                let t = i as f64 / segs as f64 * TAU;
+                parent + Vec3::new(a * t.cos(), a * t.sin(), 0.0)
             })
             .collect(),
     }
@@ -1209,8 +1286,35 @@ pub(crate) fn orbit_at(
                 m.rgb,
                 m.pos(),
                 moon_orbit_points_step(
-                    m,
+                    m.a,
+                    m.elem,
                     parent,
+                    camera,
+                    rect,
+                    ORBIT_PICK_STEP_PX,
+                    ORBIT_PICK_MAX_SEGS,
+                ),
+            );
+        }
+    }
+    if scene.show_exoplanets {
+        for p in &world.exoplanets {
+            if !scene.exo_visible(p) {
+                continue;
+            }
+            let r_px = orbit_px_radius(p.a, camera, rect);
+            let radius = p.elem.map_or(p.a * 1.2, |e| e.a * (1.0 + e.ecc));
+            if !visible(p.parent_pos, radius, r_px) {
+                continue;
+            }
+            consider(
+                p.name,
+                p.rgb,
+                p.pos(),
+                moon_orbit_points_step(
+                    p.a,
+                    p.elem,
+                    p.parent_pos,
                     camera,
                     rect,
                     ORBIT_PICK_STEP_PX,
@@ -1830,7 +1934,7 @@ fn draw_overlays(
             b.pri,
         ));
 
-        if !scene.show_labels {
+        if !scene.label_ok(b.pri) {
             continue;
         }
         let mut sub = if b.dist == 0.0 {
@@ -1916,7 +2020,7 @@ fn draw_overlays(
                 30,
             ));
 
-            if !scene.show_labels {
+            if !scene.label_ok(30) {
                 continue;
             }
             let sub = format!(
@@ -1948,8 +2052,88 @@ fn draw_overlays(
         }
     }
 
+    // ---- 系外行星（标签/命中）----
+    if scene.show_exoplanets {
+        for ep in &world.exoplanets {
+            if !scene.exo_visible(ep) {
+                continue;
+            }
+            let pos = ep.pos();
+            let Some(p) = camera.project(pos, &rect) else {
+                continue;
+            };
+            if !on_screen(p, rect, 40.0) {
+                continue;
+            }
+            // 与母星屏幕重合（远视角下整颗行星系缩成一个点，标签归恒星）
+            if let Some(pp) = camera.project(ep.parent_pos, &rect)
+                && p.distance(pp) < MERGE_PX
+            {
+                continue;
+            }
+
+            let dist_cam = pos.distance(camera.eye());
+            let r_true = ep.rkm / crate::world::AU_KM;
+            let r_vis = if scene.true_size {
+                r_true
+            } else {
+                r_true.max(min_visual_radius_au(dist_cam, height_pts, 1.8))
+            };
+            let r_px = render3d::unit_sphere_radius_px(r_vis, dist_cam, f64::from(height_pts));
+            if r_px < 1.0 {
+                if scene.true_size {
+                    let mark = true_mark_px(r_true);
+                    painter.circle_filled(p, mark, rgb(ep.rgb, 255));
+                } else {
+                    painter.circle_filled(p, 1.8, rgb(ep.rgb, 255));
+                    painter.circle_stroke(p, 4.0, Stroke::new(1.0, rgb(ep.rgb, 70)));
+                }
+            }
+
+            let jump = Jump::Body { pos, r_au: r_true };
+            hits.push(HitTarget::at(
+                p,
+                r_px.max(4.0) as f32,
+                jump,
+                ep.name,
+                ep.rgb,
+                ep.pri,
+            ));
+
+            if !scene.label_ok(ep.pri) {
+                continue;
+            }
+            let mut sub = format!(
+                "⌀ {} km",
+                crate::world::group_thousands((ep.rkm * 2.0).round() as u64)
+            );
+            if ep.hz {
+                sub.insert_str(0, "宜居带 · ");
+            }
+            if !ep.note.is_empty() {
+                sub.push_str(" · ");
+                sub.push_str(ep.note);
+            }
+            let sub2: &str = &sub;
+            let fade = label_fade(camera, pos);
+            if let Some(lr) = placer.place(
+                painter,
+                p,
+                &[
+                    (ep.name, 12.0, faded(FG, fade)),
+                    (sub2, 11.0, faded(SUB, fade)),
+                ],
+                r_px.max(4.0) as f32 + 6.0,
+                ep.pri,
+                rect,
+            ) {
+                hits.push(HitTarget::label(lr, p, jump, ep.name, ep.rgb, ep.pri));
+            }
+        }
+    }
+
     // ---- 探测器 ----
-    for pr in &world.probes {
+    for pr in world.probes.iter().filter(|_| scene.show_probes) {
         let pos = pr.pos();
         let Some(p) = camera.project(pos, &rect) else {
             continue;
@@ -1985,7 +2169,7 @@ fn draw_overlays(
             pr.rgb,
             pr.pri,
         ));
-        if !scene.show_labels {
+        if !scene.label_ok(pr.pri) {
             continue;
         }
         let mut sub = fmt_dist(pr.dist);
@@ -2019,6 +2203,9 @@ fn draw_overlays(
 
     // ---- 恒星 ----
     for s in &world.stars {
+        if !scene.star_visible(s) {
+            continue;
+        }
         let pos = s.pos();
         let Some(p) = camera.project(pos, &rect) else {
             continue;
@@ -2029,15 +2216,20 @@ fn draw_overlays(
         let sz = if s.far { 4.0f32 } else { 3.0f32 };
         painter.circle_filled(p, sz, rgb(s.rgb, 255));
         painter.circle_stroke(p, sz + 4.0, Stroke::new(1.0, rgb(s.rgb, 76)));
+        // 有行星的恒星按整个行星系取景，无行星的按 1 R☉ 贴脸
         let star_jump = Jump::Body {
             pos,
-            r_au: crate::world::STAR_RADIUS_AU,
+            r_au: world.system_radius_au(s.name),
         };
         hits.push(HitTarget::at(p, sz + 4.0, star_jump, s.name, s.rgb, s.pri));
-        if !scene.show_labels {
+        if !scene.label_ok(s.pri) {
             continue;
         }
-        let sub = format!("{} 光年（黄纬 {:+.0}°）", s.d_ly, s.lat_deg);
+        let mut sub = format!("{} 光年（黄纬 {:+.0}°）", s.d_ly, s.lat_deg);
+        if !s.note.is_empty() {
+            sub.push_str(" · ");
+            sub.push_str(s.note);
+        }
         let sub2: &str = &sub;
         let fade = label_fade(camera, pos);
         if let Some(lr) = placer.place(
@@ -2088,7 +2280,7 @@ fn draw_overlays(
             r_au: g.radius_au(),
         };
         hits.push(HitTarget::at(p, hit_r, galaxy_jump, g.name, g.rgb, g.pri));
-        if !scene.show_labels {
+        if !scene.label_ok(g.pri) {
             continue;
         }
         let sub2: &str = &sub;
@@ -2128,16 +2320,20 @@ fn draw_overlays(
     }
 
     // ---- 区域带 / 壳层标签（圈线已由黄道膜取代，只留文字锚点）----
-    for z in crate::world::zones() {
-        ring_label(camera, painter, rect, (z.r0 + z.r1) * 0.5, z.name);
-    }
-    for sh in crate::world::shells() {
-        ring_label(camera, painter, rect, sh.r, sh.name);
+    // 纯净地图模式连锚点文字一并收起
+    if !scene.clean_map {
+        for z in crate::world::zones() {
+            ring_label(camera, painter, rect, (z.r0 + z.r1) * 0.5, z.name);
+        }
+        for sh in crate::world::shells() {
+            ring_label(camera, painter, rect, sh.r, sh.name);
+        }
     }
 
     // ---- 行星区缩成一点时的提示 ----
     let au_px = camera.au_per_px(&rect);
-    if 30.07 / au_px < 6.0
+    if !scene.clean_map
+        && 30.07 / au_px < 6.0
         && let Some(p) = camera.project(Vec3::ZERO, &rect)
     {
         painter.text(
@@ -2150,6 +2346,10 @@ fn draw_overlays(
     }
 
     // ---- 立体坐标系（右下角，可悬停读坐标、点击定位）与悬停提示 ----
+    // 纯净模式：不画坐标系、不画任何悬停提示；交互命中也在应用层跳过。
+    if scene.clean_map {
+        return hits;
+    }
     let giz = gizmo(camera, rect);
     let canvas_hover = hover.filter(|p| !giz.rect.contains(*p));
 

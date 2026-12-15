@@ -89,6 +89,29 @@ fn scale_for_radius(radius: f64) -> f64 {
     (rect().height().min(rect().width()) as f64) / 2.0 * 0.85 / radius.max(1e-12)
 }
 
+/// 只跑叠加层，收本帧所有可点目标的名字（过滤/标签类用例用）。
+///
+/// 标记总会进 `hits`，所以"名字在不在"等价于"画面上有没有这个天体"，
+/// 不依赖标签有没有避开碰撞。
+fn hit_names(camera: &Camera, scene: &Scene, world: &World) -> Vec<String> {
+    let ctx = Context::default();
+    let r = rect();
+    let input = RawInput {
+        screen_rect: Some(r),
+        ..Default::default()
+    };
+    let mut names = Vec::new();
+    let mut out = ctx.run_ui(input, |ui| {
+        names.extend(
+            draw::draw_scene(ui.painter(), camera, scene, world, r, None, None)
+                .into_iter()
+                .map(|h| h.name),
+        );
+    });
+    out.textures_delta.clear();
+    names
+}
+
 /* ============================ 崩溃复现：柯伊伯带 ============================ */
 
 /// 用户报告：点击「柯伊伯带」预设后程序崩溃。
@@ -171,22 +194,36 @@ fn toggle_matrix_no_crash() {
                 for true_size in [false, true] {
                     for light in [false, true] {
                         for sky in [false, true] {
-                            let scene = Scene {
-                                show_sky: sky,
-                                show_orbits: orbits,
-                                show_labels: labels,
-                                show_moons: moons,
-                                show_membrane: true,
-                                true_size,
-                                light_on: light,
-                                light_t: if light { 5.0 } else { 0.0 },
-                                light_follow: false,
-                                light_paused: false,
-                            };
-                            for &d in &dists {
-                                let cam =
-                                    Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), d);
-                                draw_only(&cam, &scene, &world);
+                            // 过滤两档：全开 vs 收紧（近邻恒星 + 仅宜居带 + 行星级标签）
+                            for tight in [false, true] {
+                                let scene = Scene {
+                                    show_sky: sky,
+                                    show_orbits: orbits,
+                                    show_labels: labels,
+                                    show_moons: moons,
+                                    show_exoplanets: true,
+                                    show_stars: !tight,
+                                    show_probes: !tight,
+                                    star_max_ly: if tight { 25.0 } else { f64::INFINITY },
+                                    exo_hz_only: tight,
+                                    label_pri: if tight { 8 } else { 99 },
+                                    show_membrane: true,
+                                    true_size,
+                                    light_on: light,
+                                    light_t: if light { 5.0 } else { 0.0 },
+                                    light_follow: false,
+                                    light_paused: false,
+                                    clean_map: false,
+                                };
+                                for &d in &dists {
+                                    let cam = Camera::from_pose(
+                                        Vec3::ZERO,
+                                        2.30,
+                                        45.0_f64.to_radians(),
+                                        d,
+                                    );
+                                    draw_only(&cam, &scene, &world);
+                                }
                             }
                         }
                     }
@@ -1009,7 +1046,7 @@ fn close_up_render_is_finite() {
     }
 }
 
-/// 跳太阳要停在表面外一点点，跳恒星也不能停成一个点。
+/// 跳太阳要停在表面外一点点；跳恒星：有行星的按整个行星系取景，没行星的按 1 R☉，都不能停成一个点。
 #[test]
 fn focus_keeps_sun_and_stars_big() {
     let world = World::new();
@@ -1021,17 +1058,170 @@ fn focus_keeps_sun_and_stars_big() {
         "太阳应贴脸: {sun_dist:.4} AU"
     );
 
+    // 有行星的恒星（stars[0]）按行星系取景：外圈轨道 × 1.35，取景距离按半径等比放大
     let star = world.stars.first().expect("应有恒星");
+    let sys_r = world.system_radius_au(star.name);
+    assert!(
+        sys_r > crate::world::STAR_RADIUS_AU * 10.0,
+        "{} 应带行星、取景半径是行星系尺度: {sys_r}",
+        star.name
+    );
     app.focus_body(star.pos());
     let s = app.camera_state();
     assert!((s.fly_target - star.pos()).length() < 1e-9);
-    // 恒星按 1 R☉ 画，距离与太阳同量级（1 R☉ 与太阳实际半径差 <1%）
+    let want = sun_dist * sys_r / crate::world::STAR_RADIUS_AU;
+    assert!(
+        (s.fly_dist - want).abs() < want * 0.02,
+        "{} 的行星系取景距离 {:.4} 应约 {:.4}",
+        star.name,
+        s.fly_dist,
+        want
+    );
+
+    // 没行星的恒星仍按 1 R☉ 画，距离与太阳同量级（1 R☉ 与太阳实际半径差 <1%）
+    let bare = world
+        .stars
+        .iter()
+        .find(|s| !world.exoplanets.iter().any(|x| x.parent == s.name))
+        .expect("应有无行星的恒星");
+    app.focus_body(bare.pos());
+    let s = app.camera_state();
+    assert!((s.fly_target - bare.pos()).length() < 1e-9);
     assert!(
         (s.fly_dist - sun_dist).abs() < sun_dist * 0.02,
         "恒星跳转距离 {:.4} 应与太阳一致 {:.4}",
         s.fly_dist,
         sun_dist
     );
+}
+
+/// 超宽轨道伴侣不能撑爆取景：罗斯 458 / HN Peg 这类单星按恒星特写，
+/// 有内圈的用次远轨道；最外圈 ≤ 100 AU 的仍整圈 × 1.35。
+#[test]
+fn system_radius_tames_ultra_wide_companions() {
+    let world = World::new();
+    let cap = crate::world::SYSTEM_FRAME_CAP_AU;
+
+    // 单颗超宽伴星（罗斯 458 c ~1100 AU、HN Peg b ~773 AU）→ 恒星特写
+    for name in ["罗斯 458", "HN Peg"] {
+        let r = world.system_radius_au(name);
+        assert!(
+            r <= crate::world::STAR_RADIUS_AU * 2.0,
+            "{name} 只有一颗超宽伴星，应退回恒星特写，实际 {r}"
+        );
+    }
+
+    // 正常行星系：特拉比斯特-1 最外圈 0.062 AU × 1.35，仍在 100 AU 上限内
+    let trappist = world.system_radius_au("特拉比斯特-1");
+    assert!(
+        trappist < 1.0,
+        "特拉比斯特-1 应按紧凑行星系取景: {trappist}"
+    );
+
+    // 宽伴星 + 内圈：用次远轨道，不能被外圈拖到上限
+    let with_inner = world
+        .exoplanets
+        .iter()
+        .filter(|p| p.a < 1.0)
+        .map(|p| p.parent)
+        .find(|parent| {
+            world
+                .exoplanets
+                .iter()
+                .any(|q| q.parent == *parent && q.a > crate::world::SYSTEM_FRAME_CAP_AU)
+        });
+    if let Some(parent) = with_inner {
+        let r = world.system_radius_au(parent);
+        assert!(r < 10.0, "{parent} 有内圈，取景应落在内圈尺度而非上限: {r}");
+    }
+
+    // 兜底：任何恒星的取景半径都不超过上限
+    for s in &world.stars {
+        let r = world.system_radius_au(s.name);
+        assert!(
+            r <= cap && r > 0.0,
+            "{} 取景半径越界: {r} (cap {cap})",
+            s.name
+        );
+    }
+}
+
+/// 搜索跳转放宽恒星范围后，距离要 snap 回预设档（25/50/100/全部），
+/// 否则过滤按钮一个都不亮，看起来像失控。
+#[test]
+fn search_jump_snaps_star_range_to_preset() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    settle(&ctx, &mut app);
+    app.set_star_range(1.0);
+
+    // 天狼星 8.6 光年 → snap 到 25
+    for c in "tianlangxing".chars() {
+        type_char(&ctx, &mut app, 3.0, &c.to_string());
+    }
+    assert_eq!(app.search_pick_name(), Some("天狼星"));
+    frame_events(
+        &ctx,
+        &mut app,
+        3.5,
+        vec![key_event(egui::Key::Enter, false)],
+    );
+    for i in 0..30 {
+        frame_events(&ctx, &mut app, 3.6 + i as f64 / 60.0, Vec::new());
+    }
+    let ly = app.star_max_ly();
+    assert!(
+        (ly - 25.0).abs() < 0.5
+            || (ly - 50.0).abs() < 0.5
+            || (ly - 100.0).abs() < 0.5
+            || ly.is_infinite(),
+        "应 snap 到预设档，实际 {ly}"
+    );
+    assert!(ly >= 8.6, "必须能看见天狼星: {ly}");
+}
+
+/// 关掉卫星/探测器后搜到它们，跳转要顺手打开开关——跳到一片空比没搜到更费解。
+#[test]
+fn search_jump_reveals_hidden_moon_and_probe() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    settle(&ctx, &mut app);
+    app.set_show_moons_probes(false, false);
+
+    // 月球
+    for c in "yueqiu".chars() {
+        type_char(&ctx, &mut app, 3.0, &c.to_string());
+    }
+    assert_eq!(app.search_pick_name(), Some("月球"));
+    frame_events(
+        &ctx,
+        &mut app,
+        3.5,
+        vec![key_event(egui::Key::Enter, false)],
+    );
+    for i in 0..30 {
+        frame_events(&ctx, &mut app, 3.6 + i as f64 / 60.0, Vec::new());
+    }
+    let (moons, _) = app.show_moons_probes();
+    assert!(moons, "搜到月球后应自动打开卫星开关");
+
+    // 帕克太阳探测器（探测器）；不用 voyager1——搜索只收字母，数字被丢掉后会撞旅行者 2 号
+    app.set_show_moons_probes(false, false);
+    for c in "parker".chars() {
+        type_char(&ctx, &mut app, 5.0, &c.to_string());
+    }
+    assert_eq!(app.search_pick_name(), Some("帕克太阳探测器"));
+    frame_events(
+        &ctx,
+        &mut app,
+        5.5,
+        vec![key_event(egui::Key::Enter, false)],
+    );
+    for i in 0..30 {
+        frame_events(&ctx, &mut app, 5.6 + i as f64 / 60.0, Vec::new());
+    }
+    let (_, probes) = app.show_moons_probes();
+    assert!(probes, "搜到帕克太阳探测器后应自动打开探测器开关");
 }
 
 /// 启动运镜：八大行星全景起步，按 `INTRO_SECS` 落到内太阳系视角。
@@ -1170,6 +1360,175 @@ fn moon_orbits_share_the_same_toggle() {
         ..base
     };
     assert_eq!(moon_lines(&moons_off), 0, "关掉卫星开关，卫星轨道也没了");
+}
+
+/// 恒星距离上限是"画什么"的唯一口径：超过上限的恒星连标记和标签都不该出现，
+/// 上限以内的照旧（不然过滤就只是把标签藏起来）。
+#[test]
+fn star_distance_filter_hides_far_stars() {
+    let world = World::new();
+    let ly = crate::world::LY_AU;
+    let cam = Camera::from_pose(
+        Vec3::ZERO,
+        2.30,
+        45.0_f64.to_radians(),
+        Camera::dist_for_radius(45.0 * ly),
+    );
+
+    let all = hit_names(&cam, &Scene::default(), &world);
+    assert!(
+        all.iter().any(|n| n == "天狼星"),
+        "默认应画到 8.6 光年的天狼星"
+    );
+    let near = Scene {
+        star_max_ly: 25.0,
+        ..Scene::default()
+    };
+    let names = hit_names(&cam, &near, &world);
+    assert!(near.star_visible(&world.stars[0]), "4.2 光年的比邻星应保留");
+    let far = world.stars.iter().find(|s| s.d_ly > 1000.0).unwrap();
+    assert!(!near.star_visible(far), "上千光年的地标不该进 25 光年档");
+    assert!(Scene::default().star_visible(far), "默认档不该滤掉远处地标");
+    for s in &world.stars {
+        if s.d_ly > 25.0 {
+            assert!(
+                !names.iter().any(|n| n == s.name),
+                "「{}」在 {:.1} 光年外，25 光年视野里不该出现",
+                s.name,
+                s.d_ly
+            );
+        }
+    }
+    assert!(names.iter().any(|n| n == "天狼星"));
+    assert!(
+        names.len() < all.len(),
+        "20 多颗星被滤掉后命中数应下降: {} vs {}",
+        names.len(),
+        all.len()
+    );
+
+    // 关掉恒星总开关：连太阳系外的恒星标记都不画
+    let off = Scene {
+        show_stars: false,
+        ..Scene::default()
+    };
+    let none = hit_names(&cam, &off, &world);
+    for s in &world.stars {
+        assert!(
+            !none.iter().any(|n| n == s.name),
+            "恒星开关关掉后不该出现「{}」",
+            s.name
+        );
+    }
+}
+
+/// 系外行星：宜居带筛选只留 hz，母星超出距离上限时整颗行星都不画。
+#[test]
+fn exo_filter_honours_habitable_zone_and_parent_distance() {
+    let world = World::new();
+    let proxima = world.stars.iter().find(|s| s.name == "比邻星").unwrap();
+    let cam = Camera::from_pose(proxima.pos(), 2.30, 45.0_f64.to_radians(), 0.2);
+    let b = world
+        .exoplanets
+        .iter()
+        .find(|p| p.name == "比邻星 b")
+        .expect("比邻星 b 应在数据里");
+    assert!(b.hz, "比邻星 b 应标为宜居带");
+
+    let all = hit_names(&cam, &Scene::default(), &world);
+    assert!(all.iter().any(|n| n == "比邻星 b"));
+
+    let hz = Scene {
+        exo_hz_only: true,
+        ..Scene::default()
+    };
+    let names = hit_names(&cam, &hz, &world);
+    assert!(names.iter().any(|n| n == "比邻星 b"), "宜居带行星应保留");
+    for p in world
+        .exoplanets
+        .iter()
+        .filter(|p| p.parent == "比邻星" && !p.hz)
+    {
+        assert!(
+            !names.iter().any(|n| n == p.name),
+            "非宜居带的「{}」应被滤掉",
+            p.name
+        );
+    }
+
+    let too_near = Scene {
+        star_max_ly: 1.0,
+        ..Scene::default()
+    };
+    let none = hit_names(&cam, &too_near, &world);
+    assert!(
+        !none.iter().any(|n| n == "比邻星 b"),
+        "母星在 1 光年外，行星应跟着一起消失"
+    );
+}
+
+/// 标签密度只砍文字：`label_pri` 分级招，`show_labels` 是总闸。
+#[test]
+fn label_density_only_drops_text() {
+    let mut scene = Scene::default();
+    assert!(scene.label_ok(99) && scene.label_ok(30) && scene.label_ok(0));
+    scene.label_pri = 8;
+    assert!(scene.label_ok(8), "八大行星必须留名字");
+    assert!(!scene.label_ok(12), "冥王星(12)在「行星级」档收起");
+    assert!(!scene.label_ok(30), "卫星(30)在「行星级」档收起");
+    assert!(!scene.label_ok(25), "次要系外行星(25)收起");
+    scene.show_labels = false;
+    assert!(!scene.label_ok(0), "总开关关掉后一律不放标签");
+}
+
+/// 控制面板加了过滤行之后仍要整块落在画布里，且不压读数面板。
+#[test]
+fn controls_panel_stays_inside_canvas() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    frame_events(&ctx, &mut app, 0.0, Vec::new());
+    let rects = app.panel_rects();
+    let readout = rects[0];
+    let controls = rects[1];
+    assert!(
+        controls.max.y <= rect().max.y - 2.0,
+        "控制面板越出底边: {controls:?}"
+    );
+    assert!(
+        controls.min.y >= readout.max.y + 4.0,
+        "控制面板压到读数面板: {controls:?} / {readout:?}"
+    );
+    assert!(controls.min.x >= rect().min.x, "控制面板越出左边");
+}
+
+/// 过滤把目标藏起来时，搜索跳转要临时放宽：搜得到就该看得到，
+/// 否则回车之后会停在一片什么都没有的星空里。
+#[test]
+fn search_jump_reveals_target_hidden_by_filter() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    settle(&ctx, &mut app);
+    app.set_star_range(1.0); // 1 光年以内：整张恒星表都被滤掉
+    let mut t = 6.0_f64;
+    for c in "tianlangxing".chars() {
+        t += 0.05;
+        type_char(&ctx, &mut app, t, &c.to_string());
+    }
+    assert_eq!(app.search_pick_name(), Some("天狼星"));
+    frame_events(
+        &ctx,
+        &mut app,
+        t + 0.1,
+        vec![key_event(egui::Key::Enter, false)],
+    );
+    for i in 0..240 {
+        frame_events(&ctx, &mut app, t + 0.2 + i as f64 / 60.0, Vec::new());
+    }
+    let names: Vec<String> = app.hits().iter().map(|h| h.name.clone()).collect();
+    assert!(
+        names.iter().any(|n| n == "天狼星"),
+        "跳到被过滤的恒星后应自动放宽，天狼星该重新出现: {names:?}"
+    );
 }
 
 /// 每颗行星都必须压在自己那条 1px 轨道线上——这正是"轨道和星星连到一起"的验收条件。
@@ -2445,6 +2804,7 @@ fn type_search_ignores_key_repeat() {
 /// 会让结果变空的字符被拒收，查询保持可用状态。
 #[test]
 fn type_search_rejects_dead_letter() {
+    use crate::typeahead::Catalog;
     let ctx = Context::default();
     let mut app = SolarApp::new_headless();
     settle(&ctx, &mut app);
@@ -2452,10 +2812,21 @@ fn type_search_rejects_dead_letter() {
     type_char(&ctx, &mut app, 3.0, "q");
     assert_eq!(app.search_query(), Some("q"), "q 应命中地球（diqiu）");
     let before = app.search_count();
+    assert!(before >= 1, "q 应有命中");
 
-    // qz 在全表里一个都不命中（q 之后不再出现 z），这一下必须被拒收
-    type_char(&ctx, &mut app, 3.1, "z");
-    assert_eq!(app.search_query(), Some("q"), "qz 无命中，应拒收第二个字符");
+    // 在 q 后面找一个真的无命中的死键再敲它。
+    // （不能写死 qz：扩表后它被『大犬座 7』da quan zuo 的弱匹配占用了。）
+    let cat = Catalog::build(&World::new());
+    let dead = ('a'..='z')
+        .find(|c| cat.search(&format!("q{c}")).is_empty())
+        .expect("q 后应存在无命中的死键");
+    let dead = dead.to_string();
+    type_char(&ctx, &mut app, 3.1, &dead);
+    assert_eq!(
+        app.search_query(),
+        Some("q"),
+        "q{dead} 无命中，应拒收第二个字符"
+    );
     assert_eq!(app.search_count(), before, "拒收不该改变结果集");
 }
 
@@ -2541,9 +2912,13 @@ fn type_search_single_letter_stays_narrow() {
 
     let a = cat.search("a");
     let names: Vec<&str> = a.iter().map(|h| cat.entry(h.idx).name).collect();
+    // 上限 24：完整邻近星表 + 系外行星后，词首带 a 的合法条目
+    // （alioth/alkaid/arcturus/altair/alpha/andromeda/au mic/ai…）约二十条，
+    // 仍是「十几条」量级，绝不该因为拼音里到处是 a 就命中整张表。
+    // 伴星编号 `a`（格利泽 15 A 之类）属单字母词，单键查询已不认。
     assert!(
-        (2..=12).contains(&a.len()),
-        "`a` 命中数应保持在十几条以内: {names:?}"
+        (2..=24).contains(&a.len()),
+        "`a` 命中数应保持在二十条上下: {names:?}"
     );
     assert!(
         names.contains(&"南门二 A/B"),
@@ -2934,6 +3309,146 @@ fn collect_shape(s: &egui::epaint::Shape, out: &mut Vec<(String, Vec<(char, egui
 
 fn texts(rows: &[(String, Vec<(char, egui::Color32)>)]) -> Vec<&str> {
     rows.iter().map(|(t, _)| t.as_str()).collect()
+}
+
+/* ============================ 纯净地图模式（Tab） ============================ */
+
+/// 一次完整的 Tab 点击：按下 + 抬起。
+/// egui 会在 begin_frame 里按自己的 keys_down 集合覆盖 repeat 字段，
+/// 所以「连发」要靠「按下后不抬起再按一次」来模拟，而不是传给 key_event 的 repeat 参数。
+fn tab_toggle() -> Vec<egui::Event> {
+    vec![
+        key_event(egui::Key::Tab, false),
+        egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Default::default(),
+        },
+    ]
+}
+
+/// Tab 开、再 Tab 关；长按连发（repeat）不该反复翻转。
+#[test]
+fn tab_toggles_clean_map() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    frame_events(&ctx, &mut app, 0.0, Vec::new());
+    assert!(!app.clean_map(), "默认不是纯净模式");
+
+    // 首次按下：切换开
+    frame_events(&ctx, &mut app, 0.1, vec![key_event(egui::Key::Tab, false)]);
+    assert!(app.clean_map(), "Tab 应开启纯净地图");
+
+    // 不抬起再按一次：egui 判为 repeat，不该切回
+    frame_events(&ctx, &mut app, 0.2, vec![key_event(egui::Key::Tab, true)]);
+    assert!(app.clean_map(), "长按连发不该切换");
+
+    // 抬起后重新按：切换关
+    frame_events(
+        &ctx,
+        &mut app,
+        0.3,
+        vec![egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Default::default(),
+        }],
+    );
+    frame_events(&ctx, &mut app, 0.4, tab_toggle());
+    assert!(!app.clean_map(), "再按 Tab 应恢复");
+}
+
+/// 纯净模式：三块面板、比例尺、搜索 HUD 全部不画；地图本体（可点目标）仍在。
+#[test]
+fn clean_map_hides_panels_but_keeps_scene() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    // Area 的图元落后一帧才进 shapes：先跑一帧建立面板，再取一帧读它们的文字
+    frame_events(&ctx, &mut app, 0.0, Vec::new());
+    let before = frame_events(&ctx, &mut app, 0.1, Vec::new());
+    let mut rows = Vec::new();
+    collect_text(&before.shapes, &mut rows);
+    let before_texts = texts(&rows);
+    assert!(
+        before_texts.iter().any(|t| t.contains("fake star system")),
+        "常态应有读数面板：{:?}",
+        texts(&rows)
+    );
+    assert!(
+        before_texts.iter().any(|t| t.contains("天体列表")),
+        "常态应有天体列表面板"
+    );
+    assert!(!app.panel_rects().is_empty(), "常态应登记面板矩形");
+
+    frame_events(&ctx, &mut app, 0.2, tab_toggle());
+    assert!(app.clean_map());
+    frame_events(&ctx, &mut app, 0.3, Vec::new());
+    let after = frame_events(&ctx, &mut app, 0.4, Vec::new());
+    let mut rows = Vec::new();
+    collect_text(&after.shapes, &mut rows);
+    let after_texts = texts(&rows);
+    assert!(
+        !after_texts.iter().any(|t| t.contains("fake star system")),
+        "纯净模式不该有读数面板"
+    );
+    assert!(
+        !after_texts.iter().any(|t| t.contains("天体列表")),
+        "纯净模式不该有天体列表"
+    );
+    assert!(
+        !after_texts.iter().any(|t| t.contains("跳到")),
+        "纯净模式不该有预设按钮"
+    );
+    assert!(app.panel_rects().is_empty(), "纯净模式不该登记任何面板矩形");
+    assert!(!app.hits().is_empty(), "地图本体的可点目标应照常绘制");
+}
+
+/// 纯净模式连标签也收起：label_ok 是绘制/拾取共用的唯一口径。
+#[test]
+fn clean_map_hides_labels() {
+    let normal = Scene::default();
+    let clean = Scene {
+        clean_map: true,
+        ..Scene::default()
+    };
+    assert!(normal.label_ok(99), "常态应放全部标签");
+    assert!(!clean.label_ok(99), "纯净模式不放任何标签");
+    assert!(!clean.label_ok(8));
+}
+
+/// 纯净模式：打字搜索不启动，方向键平移照常；恢复后搜索重新可用。
+#[test]
+fn clean_map_keeps_camera_navigation_but_suppresses_search() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    frame_events(&ctx, &mut app, 0.0, Vec::new());
+    frame_events(&ctx, &mut app, 0.1, tab_toggle());
+    assert!(app.clean_map());
+
+    type_char(&ctx, &mut app, 0.2, "m");
+    assert!(!app.search_open(), "纯净模式不弹搜索 HUD");
+
+    let before = app.camera_state().target;
+    frame_events(
+        &ctx,
+        &mut app,
+        0.3,
+        vec![key_event(egui::Key::ArrowLeft, false)],
+    );
+    let after = app.camera_state().target;
+    assert!(
+        before.distance(after) > 1e-9,
+        "纯净模式下方向键仍应平移镜头"
+    );
+
+    frame_events(&ctx, &mut app, 0.4, tab_toggle());
+    assert!(!app.clean_map());
+    type_char(&ctx, &mut app, 0.5, "m");
+    assert!(app.search_open(), "恢复后打字搜索应重新可用");
 }
 
 /* ============================ GPU：星系贴片着色器 ============================ */

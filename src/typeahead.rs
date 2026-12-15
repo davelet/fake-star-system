@@ -13,7 +13,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, Stroke, Vec2};
 use crate::app::{FG, PRESETS, SUB, WARM, panel_frame};
 use crate::camera::Camera;
 use crate::linalg::Vec3;
-use crate::world::{AU_KM, Cat, LY_AU, STAR_RADIUS_AU, World, fmt_dist, shells, zones};
+use crate::world::{AU_KM, Cat, LY_AU, World, fmt_dist, shells, zones};
 
 /// 条目类别：既是排序权重（越靠前越"主角"），也是 HUD 上的小标签。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -23,6 +23,8 @@ pub enum Kind {
     Dwarf,
     Asteroid,
     Moon,
+    /// 系外行星（绕其他恒星运行）
+    ExoPlanet,
     Probe,
     Star,
     Galaxy,
@@ -38,6 +40,7 @@ impl Kind {
             Self::Dwarf => "矮行星",
             Self::Asteroid => "小行星",
             Self::Moon => "卫星",
+            Self::ExoPlanet => "系外行星",
             Self::Probe => "探测器",
             Self::Galaxy => "星系",
             Self::Zone => "区域",
@@ -229,6 +232,26 @@ impl Catalog {
             ));
         }
 
+        for x in &world.exoplanets {
+            let sub = if x.hz {
+                format!("距{} {} · 宜居带", x.parent, fmt_dist(x.a))
+            } else {
+                format!("距{} {}", x.parent, fmt_dist(x.a))
+            };
+            entries.push(Entry::new(
+                x.name,
+                Kind::ExoPlanet,
+                sub,
+                x.rgb,
+                Jump::Body {
+                    pos: x.pos(),
+                    r_au: x.rkm / AU_KM,
+                },
+                (x.en, x.py),
+                x.a,
+            ));
+        }
+
         for p in &world.probes {
             entries.push(Entry::new(
                 p.name,
@@ -253,7 +276,8 @@ impl Catalog {
                 s.rgb,
                 Jump::Body {
                     pos: s.pos(),
-                    r_au: STAR_RADIUS_AU,
+                    // 有行星的按整个行星系取景，无行星的按 1 R☉
+                    r_au: world.system_radius_au(s.name),
                 },
                 (s.en, s.py),
                 s.d_ly * LY_AU,
@@ -437,10 +461,18 @@ fn match_entry(e: &Entry, q: &str) -> Option<Hit> {
     }
 
     // 词首 / 音节首 / 拼音首字母
-    if let Some(w) = e.en.split_whitespace().find(|w| w.starts_with(q)) {
+    // 单字母查询不认单字母词：「格利泽 15 A」里的 `a` 是伴星编号，不该被单键 `a` 捞出来
+    let word_ok = |w: &str| !strict || w.chars().count() >= 2;
+    if let Some(w) =
+        e.en.split_whitespace()
+            .find(|w| word_ok(w) && w.starts_with(q))
+    {
         return Some(hit(Field::En, w.to_string(), head, 2));
     }
-    if let Some(s) = e.py.split_whitespace().find(|s| s.starts_with(q)) {
+    if let Some(s) =
+        e.py.split_whitespace()
+            .find(|s| word_ok(s) && s.starts_with(q))
+    {
         return Some(hit(Field::Py, s.to_string(), head, 2));
     }
     if e.initials.starts_with(q) {

@@ -109,6 +109,7 @@ The camera is an orbit camera around a movable look-at point. You can rotate, pa
 | Orbit hover / jump | Hover an orbit to highlight and name it; left-click to fly to the body on that orbit |
 | 3D gizmo | Hover the lower-right axis widget to read world coordinates; click an axis to move the look-at point, click its centre to return to the Sun |
 | Type-to-search | Type letters anywhere; Enter/Space to jump, arrows to change selection, Esc to cancel |
+| Clean map | `Tab` toggles a distraction-free view: every panel, label, hint, scale bar and gizmo disappears, leaving only the map itself. Camera controls (drag, wheel, arrow keys, `+`/`-`, `0`) still work; press `Tab` again to restore the interface |
 | Exit | `Esc`, or the **关闭 (Esc)** button |
 
 A two-second opening camera move pushes in from the eight-planet overview to the inner solar system. Any drag, zoom or preset click interrupts it immediately.
@@ -117,7 +118,7 @@ A two-second opening camera move pushes in from the eight-planet overview to the
 
 There is no text input box. Key events are read from the global egui event stream, so the first letter starts a session directly. Each catalogue entry in `data/world.json` carries two search keys: `en` for the English name and `py` for the pinyin syllables (`huo xing`). Pinyin initials are derived from those syllables at startup, so `mars`, `huoxing`, `hx` and even `火星` typed through a Chinese IME all resolve without a hard-coded index.
 
-Matching has five tiers: English prefix, pinyin prefix, onset (the start of a word or syllable, which covers exact pinyin initials such as `hx` → 火星), substring, then subsequence. A single-letter query stops after the onset tier: `a` sits inside almost every pinyin syllable, so allowing substring and subsequence there would return nearly the whole catalogue instead of a shortlist. Within the three prefix tiers the shorter search key wins, which is what keeps `yinhe` on 银河系 rather than the longer 银河系中心; after that, results are sorted by tier, object class (Sun, planet, dwarf planet, moon, probe, star, region, galaxy, view) and heliocentric distance, so the most prominent objects surface first.
+Matching has five tiers: English prefix, pinyin prefix, onset (the start of a word or syllable, which covers exact pinyin initials such as `hx` → 火星), substring, then subsequence. A single-letter query stops after the onset tier: `a` sits inside almost every pinyin syllable, so allowing substring and subsequence there would return nearly the whole catalogue instead of a shortlist. It also ignores one-character words, so the companion designator `A` in `格利泽 15 A` cannot be summoned by a bare `a`. Within the three prefix tiers the shorter search key wins, which is what keeps `yinhe` on 银河系 rather than the longer 银河系中心 and `xiannv` on 仙女座星系 rather than the star 仙女座 υ; after that, results are sorted by tier, object class (Sun, planet, dwarf planet, asteroid, moon, exoplanet, probe, star, galaxy, region, view) and heliocentric distance, so the most prominent objects surface first.
 
 The HUD prints why the selected entry matched — `英文`, `拼音`, `拼音首字母` or `中文名` — and underlines the exact characters responsible, so a surprising hit explains itself instead of making you guess. A character that would empty the result set is rejected and the query flashes red, which keeps the search out of dead states. Repeated key events from holding a key down are ignored.
 
@@ -139,9 +140,10 @@ The readout panel also shows two permanent scale facts: how much time light take
 All switches live in the lower-left panel.
 
 - **Ecliptic membrane** (on by default): a nearly transparent plane that fogs slightly at grazing angles. It is suppressed inside 0.05 AU so that close-ups are not washed out by a plane spanning ±2400 AU.
-- **Orbits** (on by default): a single layer shared by planets, dwarf planets, major moons and Parker Solar Probe. Lines are sampled from the same Keplerian elements that position the bodies, so a body always sits on its own curve. Hovering names and boldens a line; clicking jumps to the body. The picker handles both tiny circles only a couple of pixels wide and giant arcs whose centres lie far outside the screen.
+- **Orbits** (on by default): a single layer shared by planets, dwarf planets, major moons, exoplanets and Parker Solar Probe. Lines are sampled from the same Keplerian elements that position the bodies, so a body always sits on its own curve. Hovering names and boldens a line; clicking jumps to the body. The picker handles both tiny circles only a couple of pixels wide and giant arcs whose centres lie far outside the screen.
 - **Labels**: names plus distance or diameter, with rectangle avoidance and distance-based fading. Distant labels dim to about 15% opacity so they do not bury nearby objects.
 - **Moons**: Luna, Io, Europa, Ganymede, Callisto, Titan, Triton and Charon. Moon list distances are measured from the parent planet, not from the Sun.
+- **Exoplanets** (on by default, own switch): 338 confirmed planets on 184 host stars, drawn as small spheres on Keplerian loops around their star's marker. Semi-major axes, periods and radii are real measured values (radii estimated from mass when only a mass is known); the orbital orientations are illustrative because inclinations and nodes are mostly unknown in reality. Jumping to a host star frames the whole system (outer orbit × 1.35) instead of the stellar surface, and the label note reports the planet count and how many sit in the habitable zone.
 - **Starfield**: a spherical shell of stars plus a soft Milky Way band that breathes slightly during large scale changes. The band is what the Milky Way looks like from inside; it fades out as the camera leaves the disk.
 - **Galaxies**: the eight extragalactic members of the Local Group are drawn as disks lying in their real planes, not as balls. Position angle, apparent axis ratio and which side is nearer come from the catalogue, so Andromeda shows its 3 : 1 ellipse with the near side tilted towards the viewer. Spiral arms, dust lanes, the bulge and HII regions are computed per pixel, so they resolve as you approach and compress to a small glowing spot with a core when far away. Below half a pixel a galaxy becomes a labelled dot again. The Milky Way itself only appears once the camera is outside its disk.
 - **True size**: bodies are drawn at their real radii. When they fall below a pixel, markers use a logarithmic size mapping from 1.0 to 3.3 px; Earth, for example, is about 2.2 px with a faint halo.
@@ -158,9 +160,13 @@ The `0` key and the preset buttons move through more than twelve orders of magni
 - **Kuiper Belt** — 30–50 AU.
 - **Heliosphere / Voyagers** — the termination shock at 94 AU, heliopause at 120 AU, Voyager 1 at 173.1 AU (about one light-day), Voyager 2 at 144 AU and New Horizons at 64 AU.
 - **Oort Cloud** — 2,000 to 100,000 AU.
-- **Nearby Stars** — Proxima Centauri at 4.25 light-years, Alpha Centauri A/B, Sirius, Vega and others.
+- **Nearby Stars** — every known planetary system within about 65 light-years (20 pc), plus landmark systems farther out (TRAPPIST-1 at 40 light-years, TOI-700, K2-18, the Kepler Earth-cousins and Kepler-90): 205 stars carrying 338 exoplanets, 75 of them in the habitable zone. Proxima Centauri at 4.25 light-years is still the first entry, and it now shows its planets b and d.
 - **Galactic Landmarks** — the Pleiades, Orion Nebula, Deneb and the Galactic Centre at 26,670 light-years.
 - **Local Group** — the Milky Way as a disk with a D25 isophotal diameter of 87,400 light-years (the same measure the other galaxies use), the Large and Small Magellanic Clouds at 160,000 and 200,000 light-years, the Sagittarius and Sculptor dwarfs, and the Andromeda group (M31, M32, M110) at about 2.5 million light-years plus M33. Use the body list or type-to-search (`m31`, `andromeda`, `xiannvzuo`) to fly to one.
+
+### Exoplanets
+
+Every confirmed planet on record around other stars is in the catalogue: 338 planets on 184 host systems, drawn wherever their host star sits on the scale ladder. The orbital data (semi-major axis, period, radius or mass, eccentricity) and the stellar coordinates come from the NASA Exoplanet Archive `pscomppars` table; `tools/gen-exo-data.mjs` fetches the archive and merges it into `data/world.json` with Chinese names, pinyin search keys and one-line notes. Orbital inclinations and nodes are set to illustrative values (the real ones are mostly unmeasured), and unknown radii are estimated from mass with a mass–radius relation. Seventy-five of the 338 are tagged as sitting in their star's habitable zone (insolation between 0.25 and 1.8 Earths) and said so in its note.
 
 ### Spacecraft
 
@@ -174,7 +180,7 @@ When any probe is close enough that its long edge exceeds 16 px, its triangular 
 
 | File | Responsibility |
 |---|---|
-| `data/world.json` | Single source of truth for bodies, moons, probes, stars, the Milky Way, galaxies, zones and shells |
+| `data/world.json` | Single source of truth for bodies, moons, probes, stars, exoplanets, the Milky Way, galaxies, zones and shells |
 | `build.rs` | Gzip-compresses and embeds the JSON at build time, validating its syntax |
 | `src/world.rs` | Runtime decompression, RA/Dec to ecliptic conversion, Kepler solver, distance and light-time formatting |
 | `src/typeahead.rs` | Search catalogue, tiered matching (English / pinyin / initials / Chinese name), session state and the HUD |
@@ -188,7 +194,7 @@ When any probe is close enough that its long edge exceeds 16 px, its triangular 
 
 A few implementation choices are worth calling out:
 
-- **Data first.** Editing `data/world.json` and rebuilding is all that is needed to change the catalogue. The JSON is compressed from about 6 KB to 1.8 KB inside the executable.
+- **Data first.** Editing `data/world.json` and rebuilding is all that is needed to change the catalogue. The JSON (about 175 KB with the exoplanet tables, which `tools/gen-exo-data.mjs` refreshes from the NASA Exoplanet Archive) gzip-compresses to about 31 KB inside the executable.
 - **Search keys are data.** Every catalogue entry carries `en` (English name) and `py` (pinyin syllables, space separated). Pinyin initials are derived from the syllables at startup, so there is no separate initials field and no pinyin crate. An entry missing these fields still appears in the body list but cannot be found by typing.
 - **Procedural surfaces.** No textures are shipped. Earth's continents and ice, the mottling and polar caps of rocky worlds, and the zonal bands of gas giants are computed in `SPHERE_WGSL` from object-space coordinates.
 - **Procedural galaxies.** Each galaxy is a single quad lying in its disk plane; `GALAXY_WGSL` shades it from disk coordinates, so arms, dust lanes and the bulge keep the correct perspective at any tilt. The orientation is derived in `src/world.rs` from `pa_deg` (position angle), the apparent axis ratio (which gives the inclination of a thin disk) and `near_sign` (which half is closer to us). `shape` selects one of four looks: `spiral`, `magellanic`, `elliptical` or `dwarf`. The `milky_way` entry instead takes the Galactic pole (`pole_ra_h` / `pole_dec_deg`) and a physical `radius_ly`.

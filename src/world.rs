@@ -18,6 +18,8 @@ pub const AU_KM: f64 = 149_597_870.7;
 pub const LY_AU: f64 = 63_241.077_084;
 /// 恒星半径的占位值（1 R☉，AU）：数据里没有恒星半径，贴脸看时按太阳大小画。
 pub const STAR_RADIUS_AU: f64 = 0.00465;
+/// 行星系跳转取景半径的上限（AU）：超宽轨道伴侣不撑爆视野，见 [`World::system_radius_au`]。
+pub const SYSTEM_FRAME_CAP_AU: f64 = 100.0;
 /// 光速，AU/秒
 pub const C_AU_PER_S: f64 = 1.0 / 499.004_784;
 /// J2000 历元（儒略日 2451545.0）对应的 Unix 日（2000-01-01 12:00 TT ≈ 946728000 s）
@@ -259,6 +261,8 @@ pub struct Star {
     pub rgb: [u8; 3],
     pub pri: i32,
     pub far: bool,
+    /// 行星系统一句话说明（如「3 颗行星 · 1 颗位于宜居带」）；无行星为空
+    pub note: &'static str,
     pub x: f64,
     pub y: f64,
     pub z: f64,
@@ -272,6 +276,50 @@ impl Star {
     /// 距太阳距离（AU）
     pub fn dist_au(&self) -> f64 {
         self.d_ly * LY_AU
+    }
+}
+
+/// 系外行星：绕**别的恒星**运行的行星，位置 = 母星位置 + 局部轨道偏移。
+///
+/// 轨道要素是示意取向（真实系统的轨道倾角/升交点大多未知），
+/// 半长轴与周期是真实测量值；半径有实测用实测，仅有质量时按质量-半径关系估算。
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub struct ExoPlanet {
+    pub name: &'static str,
+    pub en: &'static str,
+    /// 检索用的拼音音节（小写、空格分词，如 `bi lin xing b`）
+    pub py: &'static str,
+    /// 母恒星显示名（与 [`Star::name`] 对应）
+    pub parent: &'static str,
+    /// 母恒星位置（黄道 AU）：轨道采样以此为中心
+    pub parent_pos: Vec3,
+    /// 母恒星距太阳（光年）：距离过滤时和恒星一起进退
+    pub parent_ly: f64,
+    /// 半长轴（AU，到母星）
+    pub a: f64,
+    /// 半径（km）
+    pub rkm: f64,
+    /// 质量（地球质量，未知为 0）
+    pub mass_me: f64,
+    /// 公转周期（天，未知为 0）
+    pub period_d: f64,
+    /// 位于宜居带
+    pub hz: bool,
+    /// 一句话说明
+    pub note: &'static str,
+    pub rgb: [u8; 3],
+    pub pri: i32,
+    /// 黄道坐标（AU）
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub elem: Option<Elements>,
+}
+
+impl ExoPlanet {
+    pub fn pos(&self) -> Vec3 {
+        Vec3::new(self.x, self.y, self.z)
     }
 }
 
@@ -526,6 +574,9 @@ struct WorldJson {
     moons: Vec<MoonJson>,
     probes: Vec<ProbeJson>,
     stars: Vec<StarJson>,
+    /// 系外行星（绕其他恒星运行；可缺省）
+    #[serde(default)]
+    exoplanets: Vec<ExoPlanetJson>,
     galaxies: Vec<GalaxyJson>,
     /// 我们自己的星系：单独一条，不在「河外星系」清单里
     milky_way: GalaxyJson,
@@ -642,6 +693,43 @@ struct StarJson {
     rgb: Rgb,
     pri: i32,
     far: bool,
+    /// 行星系统一句话说明（可选）
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Deserialize)]
+struct ExoPlanetJson {
+    name: String,
+    /// 母恒星的 `name`（必须能在 `stars` 里找到）
+    parent: String,
+    #[serde(default)]
+    en: Option<String>,
+    #[serde(default)]
+    py: Option<String>,
+    /// 半长轴（AU，到母星）
+    a_au: f64,
+    /// 半径（km）
+    rkm: f64,
+    /// 质量（地球质量，可选，仅元数据）
+    #[serde(default)]
+    mass_me: f64,
+    /// 公转周期（天，可选，仅元数据）
+    #[serde(default)]
+    period_d: f64,
+    /// 是否位于宜居带
+    #[serde(default)]
+    hz: bool,
+    #[serde(default)]
+    note: String,
+    rgb: Rgb,
+    pri: i32,
+    /// 局部轨道要素（相对母星；缺省整组时退回正圆、示意取向）
+    ecc: Option<f64>,
+    incl_deg: Option<f64>,
+    node_deg: Option<f64>,
+    argp_deg: Option<f64>,
+    m0_deg: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -721,6 +809,7 @@ struct Tables {
     moons: Vec<Moon>,
     probes: Vec<Probe>,
     stars: Vec<Star>,
+    exoplanets: Vec<ExoPlanet>,
     galaxies: Vec<Galaxy>,
     milky_way: Galaxy,
     zones: Vec<Zone>,
@@ -1219,7 +1308,7 @@ fn load_tables() -> Tables {
         })
         .collect();
 
-    let stars = raw
+    let stars: Vec<Star> = raw
         .stars
         .into_iter()
         .map(|s| {
@@ -1234,10 +1323,57 @@ fn load_tables() -> Tables {
                 rgb: s.rgb,
                 pri: s.pri,
                 far: s.far,
+                note: leak(s.note),
                 x,
                 y,
                 z,
                 lat_deg: lat.to_degrees(),
+            }
+        })
+        .collect();
+
+    // 系外行星：位置 = 母星位置 + 局部轨道偏移（母星必须在 stars 里注册过）
+    let exoplanets = raw
+        .exoplanets
+        .into_iter()
+        .map(|p| {
+            let parent = stars
+                .iter()
+                .find(|s| s.name == p.parent)
+                .unwrap_or_else(|| {
+                    panic!("系外行星「{}」的母星「{}」不在 stars 里", p.name, p.parent)
+                });
+            let a = p.a_au;
+            let el = Elements {
+                a,
+                ecc: opt_f64(p.ecc, 0.0).clamp(0.0, 0.9),
+                incl_deg: opt_f64(p.incl_deg, 0.0),
+                node_deg: opt_f64(p.node_deg, 0.0),
+                argp_deg: opt_f64(p.argp_deg, 0.0),
+                // 相位只是让同系统行星错开，没有观测约束；缺省按名字哈希撒开
+                m0_deg: opt_f64(p.m0_deg, name_hash_deg(&p.name)),
+            };
+            let rel = el.position_at(days);
+            let parent_pos = parent.pos();
+            ExoPlanet {
+                name: leak(p.name),
+                en: leak(p.en.unwrap_or_default()),
+                py: leak(p.py.unwrap_or_default()),
+                parent: leak(p.parent),
+                parent_pos,
+                parent_ly: parent.d_ly,
+                a,
+                rkm: p.rkm,
+                mass_me: p.mass_me,
+                period_d: p.period_d,
+                hz: p.hz,
+                note: leak(p.note),
+                rgb: p.rgb,
+                pri: p.pri,
+                x: parent_pos.x + rel.x,
+                y: parent_pos.y + rel.y,
+                z: parent_pos.z + rel.z,
+                elem: Some(el),
             }
         })
         .collect();
@@ -1317,6 +1453,7 @@ fn load_tables() -> Tables {
         moons,
         probes,
         stars,
+        exoplanets,
         galaxies,
         milky_way,
         zones,
@@ -1326,11 +1463,23 @@ fn load_tables() -> Tables {
     }
 }
 
+/// 由名字派生的确定性角度（0~360°）：给缺省轨道相位用，保证每次启动布局一致。
+fn name_hash_deg(name: &str) -> f64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (h % 360_000) as f64 / 1000.0
+}
+
 pub struct World {
     pub bodies: Vec<Body>,
     pub moons: Vec<Moon>,
     pub probes: Vec<Probe>,
     pub stars: Vec<Star>,
+    /// 系外行星：绕其他恒星运行，位置为世界坐标
+    pub exoplanets: Vec<ExoPlanet>,
     /// 河外星系（本星系群），尺度在十万到百万光年量级
     pub galaxies: Vec<Galaxy>,
     /// 银河系：中心在银心（距太阳 26,670 光年），太阳在盘内
@@ -1347,6 +1496,7 @@ impl World {
             moons: t.moons.clone(),
             probes: t.probes.clone(),
             stars: t.stars.clone(),
+            exoplanets: t.exoplanets.clone(),
             galaxies: t.galaxies.clone(),
             milky_way: t.milky_way,
             belt: t.belt.clone(),
@@ -1358,6 +1508,42 @@ impl World {
             .iter()
             .find(|b| b.id == id)
             .expect("unknown body id")
+    }
+
+    /// 有行星的恒星跳转取景半径（AU）：外圈行星轨道 × 1.35；
+    /// 无行星的恒星按 1 R☉（[`STAR_RADIUS_AU`]），贴脸看才有实体。
+    ///
+    /// 超宽轨道伴侣（最外圈 > [`SYSTEM_FRAME_CAP_AU`]）不当取景依据：
+    /// 罗斯 458 这类单颗伴星远在 1000 AU 外，按外圈取景会把恒星缩成一个点、画面全空；
+    /// 此时单星退回恒星特写，多星改用次远轨道看内圈——宽伴星留作平移发现。
+    /// 取景半径同时封顶 [`SYSTEM_FRAME_CAP_AU`]，再大的空轨道也不配撑爆视野。
+    pub fn system_radius_au(&self, star_name: &str) -> f64 {
+        let mut orbits: Vec<f64> = self
+            .exoplanets
+            .iter()
+            .filter(|p| p.parent == star_name)
+            .map(|p| p.a)
+            .collect();
+        orbits.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        // 1.35 倍留边只给「真的有轨道」的情况；恒星特写本身不再放大
+        match orbits.as_slice() {
+            [] => STAR_RADIUS_AU,
+            [only] => {
+                if *only > SYSTEM_FRAME_CAP_AU {
+                    STAR_RADIUS_AU
+                } else {
+                    (*only * 1.35).clamp(STAR_RADIUS_AU, SYSTEM_FRAME_CAP_AU)
+                }
+            }
+            [outer, second, ..] => {
+                let basis = if *outer > SYSTEM_FRAME_CAP_AU {
+                    *second
+                } else {
+                    *outer
+                };
+                (basis * 1.35).clamp(STAR_RADIUS_AU, SYSTEM_FRAME_CAP_AU)
+            }
+        }
     }
 }
 
@@ -1694,7 +1880,9 @@ mod tests {
         assert_eq!(w.bodies.len(), 15);
         assert_eq!(w.moons.len(), 8);
         assert_eq!(w.probes.len(), 4);
-        assert_eq!(w.stars.len(), 27);
+        // 邻近（<20 pc）有行星恒星 + 著名远距系统，由 tools/gen-exo-data.mjs 生成
+        assert_eq!(w.stars.len(), 205);
+        assert_eq!(w.exoplanets.len(), 338);
         assert_eq!(zones().len(), 3);
         assert_eq!(shells().len(), 2);
 
@@ -1712,6 +1900,23 @@ mod tests {
         // 月球应靠近地球
         let d = (moon.pos() - earth.pos()).length();
         assert!(d > 0.001 && d < 0.01, "moon-parent dist={d}");
+
+        // 系外行星抽查：母星可解析、位置在母星附近、宜居带行星有一批
+        for x in w.exoplanets.iter().step_by(37) {
+            let parent = w
+                .stars
+                .iter()
+                .find(|s| s.name == x.parent)
+                .unwrap_or_else(|| panic!("{} 的母星应可解析", x.name));
+            let d = (x.pos() - parent.pos()).length();
+            assert!(
+                d > 0.0 && d < x.a * 2.0,
+                "{} 距母星应在轨道尺度: {d} AU",
+                x.name
+            );
+        }
+        let hz = w.exoplanets.iter().filter(|x| x.hz).count();
+        assert!(hz >= 10, "宜居带行星应有一批: {hz}");
     }
 
     #[test]

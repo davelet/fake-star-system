@@ -5,6 +5,7 @@
 //! - Shift + 拖拽 / 右键拖拽 / 中键拖拽 = 平移
 //! - 滚轮 = 以光标为锚点缩放
 //! - 方向键平移、+/- 缩放、0 回内太阳系、Esc 退出
+//! - Tab 纯净地图：收起全部面板/标签/提示，只留地图本体；再按一次恢复
 
 use eframe::egui::{self, Color32, Id, Pos2, Rect, Sense};
 
@@ -353,6 +354,7 @@ impl SolarApp {
 
         // 2) 导航键
         let mut jump = None;
+        let mut reveal: Option<(&'static str, typeahead::Kind)> = None;
         let mut close = false;
         {
             let Self {
@@ -362,7 +364,9 @@ impl SolarApp {
                 if keys.cancel {
                     close = true;
                 } else if keys.commit {
-                    jump = Some(catalog.entry(s.pick()).jump);
+                    let entry = catalog.entry(s.pick());
+                    reveal = Some((entry.name, entry.kind));
+                    jump = Some(entry.jump);
                     close = true;
                 } else if keys.back {
                     if !s.back(catalog) {
@@ -378,6 +382,9 @@ impl SolarApp {
         if close {
             self.search = None;
         }
+        if let Some((name, kind)) = reveal {
+            self.reveal_filtered(name, kind);
+        }
         if let Some(j) = jump {
             self.scene.light_follow = false;
             self.apply_jump(j);
@@ -385,8 +392,38 @@ impl SolarApp {
         false
     }
 
+    /// 过滤把搜索到的目标藏起来了，就临时放宽到它能看见：
+    /// 搜得到却跳到一片空处是最费解的状态。
+    ///
+    /// 恒星距离放宽时 snap 到上一个预设档（25/50/100/全部），
+    /// 免得出现「按钮一个都不亮、列表却写着 ≤ 8.6 光年」的失控感。
+    fn reveal_filtered(&mut self, name: &str, kind: typeahead::Kind) {
+        match kind {
+            typeahead::Kind::Star => {
+                if let Some(s) = self.world.stars.iter().find(|s| s.name == name) {
+                    self.scene.show_stars = true;
+                    if s.d_ly > self.scene.star_max_ly {
+                        self.scene.star_max_ly = snap_star_ly(s.d_ly);
+                    }
+                }
+            }
+            typeahead::Kind::ExoPlanet => {
+                if let Some(p) = self.world.exoplanets.iter().find(|p| p.name == name) {
+                    self.scene.show_exoplanets = true;
+                    self.scene.exo_hz_only = false;
+                    if p.parent_ly > self.scene.star_max_ly {
+                        self.scene.star_max_ly = snap_star_ly(p.parent_ly);
+                    }
+                }
+            }
+            typeahead::Kind::Probe => self.scene.show_probes = true,
+            typeahead::Kind::Moon => self.scene.show_moons = true,
+            _ => {}
+        }
+    }
+
     /// 天体"看起来有多大"的参考半径（AU）：有真实半径用真实值，
-    /// 恒星按 1 R☉ 估，探测器这类点目标返回 0（退回固定距离）。
+    /// 恒星按 1 R☉ 估（有行星的按整个行星系取景），探测器这类点目标返回 0（退回固定距离）。
     fn look_radius_au(&self, pos: Vec3) -> f64 {
         let at = |p: Vec3| p.distance(pos) < 1e-9;
         if let Some(b) = self.world.bodies.iter().find(|b| at(b.pos())) {
@@ -395,8 +432,11 @@ impl SolarApp {
         if let Some(m) = self.world.moons.iter().find(|m| at(m.pos())) {
             return m.rkm / crate::world::AU_KM;
         }
-        if self.world.stars.iter().any(|s| at(s.pos())) {
-            return crate::world::STAR_RADIUS_AU;
+        if let Some(x) = self.world.exoplanets.iter().find(|x| at(x.pos())) {
+            return x.rkm / crate::world::AU_KM;
+        }
+        if let Some(s) = self.world.stars.iter().find(|s| at(s.pos())) {
+            return self.world.system_radius_au(s.name);
         }
         0.0
     }
@@ -492,6 +532,31 @@ impl SolarApp {
         self.scene.light_paused = paused;
     }
 
+    /// 模拟「恒星范围」拨到某一档（正式交互走左下角的过滤按钮）。
+    #[cfg(test)]
+    pub fn set_star_range(&mut self, ly: f64) {
+        self.scene.star_max_ly = ly;
+    }
+
+    /// 恒星距离上限（测试断言用）。
+    #[cfg(test)]
+    pub fn star_max_ly(&self) -> f64 {
+        self.scene.star_max_ly
+    }
+
+    /// 卫星 / 探测器开关（测试断言用）。
+    #[cfg(test)]
+    pub fn show_moons_probes(&self) -> (bool, bool) {
+        (self.scene.show_moons, self.scene.show_probes)
+    }
+
+    /// 关掉卫星 / 探测器（正式交互走显示开关面板）。
+    #[cfg(test)]
+    pub fn set_show_moons_probes(&mut self, moons: bool, probes: bool) {
+        self.scene.show_moons = moons;
+        self.scene.show_probes = probes;
+    }
+
     /// 上一帧的可点目标（测试断言用）。
     #[cfg(test)]
     pub fn hits(&self) -> &[draw::HitTarget] {
@@ -502,6 +567,12 @@ impl SolarApp {
     #[cfg(test)]
     pub fn panel_rects(&self) -> &[Rect] {
         &self.panel_rects
+    }
+
+    /// 纯净地图模式是否开启（测试断言用）。
+    #[cfg(test)]
+    pub fn clean_map(&self) -> bool {
+        self.scene.clean_map
     }
 
     /// 搜索是否开着（测试断言用）。
@@ -548,10 +619,49 @@ impl SolarApp {
     pub fn tick(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
 
+        // ---------- 纯净地图模式（Tab）----------
+        // 单键切换、不认长按连发；进纯净模式时收掉正在进行的搜索，
+        // 免得 HUD 被藏起来后搜索还在后台吃按键。
+        let toggle_clean = ui.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::Tab,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        });
+        if toggle_clean {
+            self.scene.clean_map = !self.scene.clean_map;
+            if self.scene.clean_map {
+                self.search = None;
+                self.suppress_click = false;
+            }
+            // egui 把 Tab 当作焦点导航键。不清掉的话，退出纯净模式那一帧面板按钮
+            // 会拿到焦点，下一次打字就被 focused().is_none() 挡住、搜索打不开。
+            ui.ctx().memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+                m.move_focus(egui::FocusDirection::None);
+            });
+            ui.ctx().request_repaint();
+        }
+        let clean_map = self.scene.clean_map;
+
         // ---------- 打字搜索 ----------
         // 必须抢在一切输入处理之前：导航键在这里被 consume_key 吃掉，
         // 后面的 key_pressed / 指针判断就读不到它们了。
-        let suppress_click = self.handle_type_search(ui);
+        // 纯净模式下不搜索——否则 HUD 被藏起来，按键却还在后台改查询串。
+        let suppress_click = if clean_map {
+            false
+        } else {
+            self.handle_type_search(ui)
+        };
 
         // ---------- 输入 ----------
         let (
@@ -670,8 +780,10 @@ impl SolarApp {
         let _ = self.camera.smooth(f64::from(dt).min(0.1));
 
         // ---------- 画布 ----------
-        // 面板上方的光标不算画布悬停（否则轨道名牌会从面板底下冒出来）
-        let canvas_hover = if self.pointer_over_panel(hover) {
+        // 面板上方的光标不算画布悬停（否则轨道名牌会从面板底下冒出来）。
+        // 纯净模式连画布命中一起收起：悬停提示、轨道高亮、gizmo/方位牌/天体点击跳转
+        // 全部不响应；拖拽环绕、方向键平移、滚轮缩放这类相机操作照常可用。
+        let canvas_hover = if clean_map || self.pointer_over_panel(hover) {
             None
         } else {
             hover
@@ -763,14 +875,19 @@ impl SolarApp {
                 Pos2::new(rect.min.x + 190.0, bar_y + 16.0),
             ));
         }
-        self.sun_hint = draw::draw_sun_hint(
-            &painter,
-            &self.camera,
-            rect,
-            self.sun_pos(),
-            &obstacles,
-            canvas_hover,
-        );
+        // 方位牌也是叠加层，纯净模式下不画，并清掉上一帧的命中区
+        self.sun_hint = if clean_map {
+            None
+        } else {
+            draw::draw_sun_hint(
+                &painter,
+                &self.camera,
+                rect,
+                self.sun_pos(),
+                &obstacles,
+                canvas_hover,
+            )
+        };
         // 搜索里的选中项：屏幕内画呼吸圈，屏幕外画边缘箭头（跳之前先看得见目标）
         if let Some(pick) = self.search.as_ref().map(TypeSearch::pick) {
             typeahead::draw_target(
@@ -804,86 +921,97 @@ impl SolarApp {
         let mut preset_clicked: Option<String> = None;
         let mut focus_clicked: Option<Jump> = None;
         let mut close_clicked = false;
-        let ro = draw::readout(camera, rect);
-        let ctx = ui.ctx().clone();
 
-        // 左上：读数
-        let r = egui::Area::new(Id::unique("readout"))
-            .fixed_pos(Pos2::new(rect.min.x + 14.0, rect.min.y + 14.0))
-            .movable(false)
-            .show(&ctx, |ui| {
-                panel_frame(ui.style()).show(ui, |ui| {
-                    // min+max 同值 = 定宽
-                    ui.set_min_width(280.0);
-                    ui.set_max_width(280.0);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("fake star system").size(15.0).color(FG));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button(egui::RichText::new("关闭 (Esc)").size(11.0))
-                                .clicked()
-                            {
-                                close_clicked = true;
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                    egui::Grid::new("ro_grid")
-                        .num_columns(2)
-                        .spacing([12.0, 3.0])
-                        .show(ui, |ui| {
-                            ui.label(egui::RichText::new("1 像素 =").color(SUB));
-                            ui.label(
-                                egui::RichText::new(fmt_dist(ro.px_au))
-                                    .size(13.0)
-                                    .color(WARM),
+        // 纯净地图：所有浮动面板、比例尺、搜索 HUD 都不画；panel_rects 已清空，
+        // 整块画布都算地图，不被面板遮挡。
+        if !clean_map {
+            let ro = draw::readout(camera, rect);
+            let ctx = ui.ctx().clone();
+
+            // 左上：读数
+            let r = egui::Area::new(Id::unique("readout"))
+                .fixed_pos(Pos2::new(rect.min.x + 14.0, rect.min.y + 14.0))
+                .movable(false)
+                .show(&ctx, |ui| {
+                    panel_frame(ui.style()).show(ui, |ui| {
+                        // min+max 同值 = 定宽
+                        ui.set_min_width(280.0);
+                        ui.set_max_width(280.0);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("fake star system").size(15.0).color(FG));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button(egui::RichText::new("关闭 (Esc)").size(11.0))
+                                        .clicked()
+                                    {
+                                        close_clicked = true;
+                                    }
+                                },
                             );
-                            ui.end_row();
-
-                            ui.label(egui::RichText::new("屏幕半宽").color(SUB));
-                            ui.label(egui::RichText::new(fmt_dist(ro.half_au)).color(FG));
-                            ui.end_row();
-
-                            ui.label(egui::RichText::new("光走过 1 像素").color(SUB));
-                            ui.label(egui::RichText::new(fmt_light(ro.light_px)).color(FG));
-                            ui.end_row();
-
-                            ui.label(egui::RichText::new("光到屏幕边缘").color(SUB));
-                            ui.label(egui::RichText::new(fmt_light(ro.light_edge)).color(FG));
-                            ui.end_row();
                         });
-
-                    if scene.light_on {
                         ui.add_space(6.0);
-                        ui.separator();
-                        egui::Grid::new("lt_grid")
+                        egui::Grid::new("ro_grid")
                             .num_columns(2)
                             .spacing([12.0, 3.0])
                             .show(ui, |ui| {
-                                ui.label(egui::RichText::new("光已传播").color(SUB));
+                                ui.label(egui::RichText::new("1 像素 =").color(SUB));
                                 ui.label(
-                                    egui::RichText::new(fmt_light(scene.light_t))
+                                    egui::RichText::new(fmt_dist(ro.px_au))
                                         .size(13.0)
                                         .color(WARM),
                                 );
                                 ui.end_row();
-                                ui.label(egui::RichText::new("已到达").color(SUB));
-                                ui.label(
-                                    egui::RichText::new(draw::light_reached(world, scene.light_t))
-                                        .color(FG),
-                                );
+
+                                ui.label(egui::RichText::new("屏幕半宽").color(SUB));
+                                ui.label(egui::RichText::new(fmt_dist(ro.half_au)).color(FG));
+                                ui.end_row();
+
+                                ui.label(egui::RichText::new("光走过 1 像素").color(SUB));
+                                ui.label(egui::RichText::new(fmt_light(ro.light_px)).color(FG));
+                                ui.end_row();
+
+                                ui.label(egui::RichText::new("光到屏幕边缘").color(SUB));
+                                ui.label(egui::RichText::new(fmt_light(ro.light_edge)).color(FG));
                                 ui.end_row();
                             });
-                    }
-                });
-            })
-            .response
-            .rect;
-        panel_rects.push(r);
 
-        // 左下：控制
-        let r = egui::Area::new(Id::unique("controls"))
-            .fixed_pos(Pos2::new(rect.min.x + 14.0, rect.max.y - 190.0))
+                        if scene.light_on {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            egui::Grid::new("lt_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 3.0])
+                                .show(ui, |ui| {
+                                    ui.label(egui::RichText::new("光已传播").color(SUB));
+                                    ui.label(
+                                        egui::RichText::new(fmt_light(scene.light_t))
+                                            .size(13.0)
+                                            .color(WARM),
+                                    );
+                                    ui.end_row();
+                                    ui.label(egui::RichText::new("已到达").color(SUB));
+                                    ui.label(
+                                        egui::RichText::new(draw::light_reached(
+                                            world,
+                                            scene.light_t,
+                                        ))
+                                        .color(FG),
+                                    );
+                                    ui.end_row();
+                                });
+                        }
+                    });
+                })
+                .response
+                .rect;
+            panel_rects.push(r);
+
+            // 左下：控制
+            // 从底边往上长：内容会随过滤/标签开关增加，固定 y 偏移早晚会把面板推出画面
+            let r = egui::Area::new(Id::unique("controls"))
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(14.0, -12.0))
             .movable(false)
             .show(&ctx, |ui| {
                 panel_frame(ui.style()).show(ui, |ui| {
@@ -908,6 +1036,9 @@ impl SolarApp {
                             (&mut scene.show_orbits, "轨道"),
                             (&mut scene.show_labels, "标签"),
                             (&mut scene.show_moons, "卫星"),
+                            (&mut scene.show_exoplanets, "系外行星"),
+                            (&mut scene.show_stars, "恒星"),
+                            (&mut scene.show_probes, "探测器"),
                             (&mut scene.true_size, "真实大小"),
                         ] {
                             let resp =
@@ -920,6 +1051,61 @@ impl SolarApp {
                             };
                             if resp.clicked() {
                                 *on = !*on;
+                            }
+                        }
+                    });
+                    // ---- 过滤：决定「画什么」，和上面的开关同一层语义 ----
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("恒星范围").size(11.0).color(SUB));
+                        for (ly, name) in [
+                            (f64::INFINITY, "全部"),
+                            (100.0, "100 光年"),
+                            (50.0, "50 光年"),
+                            (25.0, "25 光年"),
+                        ] {
+                            let on = if ly.is_infinite() {
+                                scene.star_max_ly.is_infinite()
+                            } else {
+                                (scene.star_max_ly - ly).abs() < 0.5
+                            };
+                            let resp = ui.selectable_label(on, egui::RichText::new(name).size(12.0));
+                            if resp
+                                .on_hover_text("只画这个距离以内的恒星，系外行星跟着母星一起进退")
+                                .clicked()
+                            {
+                                scene.star_max_ly = ly;
+                            }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("系外行星").size(11.0).color(SUB));
+                        for (hz, name) in [(false, "全部"), (true, "仅宜居带")] {
+                            let resp = ui.selectable_label(
+                                scene.exo_hz_only == hz,
+                                egui::RichText::new(name).size(12.0),
+                            );
+                            if resp
+                                .on_hover_text("宜居带按入射通量 0.25–1.8 倍地球筛选")
+                                .clicked()
+                            {
+                                scene.exo_hz_only = hz;
+                            }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("标签").size(11.0).color(SUB));
+                        for (pri, name, tip) in [
+                            (99, "全部", "所有画面上的天体都带名字"),
+                            (12, "主要", "收起小行星、卫星、目录星和次要系外行星的名字"),
+                            (8, "行星级", "只留行星级（pri ≤ 8）、太阳与星系的名字"),
+                        ] {
+                            let resp = ui.selectable_label(
+                                scene.label_pri == pri,
+                                egui::RichText::new(name).size(12.0),
+                            );
+                            if resp.on_hover_text(tip).clicked() {
+                                scene.label_pri = pri;
                             }
                         }
                     });
@@ -1001,11 +1187,11 @@ impl SolarApp {
             })
             .response
             .rect;
-        panel_rects.push(r);
-        let controls_top = r.min.y;
+            panel_rects.push(r);
+            let controls_top = r.min.y;
 
-        // 右侧：天体列表
-        let r = egui::Area::new(Id::unique("list"))
+            // 右侧：天体列表
+            let r = egui::Area::new(Id::unique("list"))
             .fixed_pos(Pos2::new(rect.max.x - 250.0, rect.min.y + 14.0))
             .movable(false)
             .show(&ctx, |ui| {
@@ -1020,6 +1206,30 @@ impl SolarApp {
                     });
                     if !*list_open {
                         return;
+                    }
+                    {
+                        // 列表跟着过滤走：画面上看不到的，这里也不列，免得清单越滚越长
+                        let mut parts: Vec<String> = Vec::new();
+                        if !scene.show_stars {
+                            parts.push("恒星已关".to_string());
+                        } else if scene.star_max_ly.is_finite() {
+                            parts.push(format!("恒星 ≤ {} 光年", scene.star_max_ly as u32));
+                        }
+                        if !scene.show_exoplanets {
+                            parts.push("系外行星已关".to_string());
+                        } else if scene.exo_hz_only {
+                            parts.push("系外行星仅宜居带".to_string());
+                        }
+                        if !scene.show_probes {
+                            parts.push("探测器已关".to_string());
+                        }
+                        if !parts.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("已过滤：{}", parts.join(" · ")))
+                                    .size(11.0)
+                                    .color(SUB),
+                            );
+                        }
                     }
                     egui::ScrollArea::vertical()
                         // 给右下角的立体坐标系留出位置
@@ -1106,6 +1316,7 @@ impl SolarApp {
                                 world
                                     .probes
                                     .iter()
+                                    .filter(|_| scene.show_probes)
                                     .map(|p| {
                                         (
                                             p.name.to_string(),
@@ -1126,13 +1337,42 @@ impl SolarApp {
                                     world
                                         .stars
                                         .iter()
-                                        .filter(|s| s.far == far)
+                                        .filter(|s| s.far == far && scene.star_visible(s))
                                         .map(|s| {
+                                            let n_planets = world
+                                                .exoplanets
+                                                .iter()
+                                                .filter(|x| x.parent == s.name)
+                                                .count();
+                                            let sub = if n_planets > 0 {
+                                                format!("{} · {} 颗行星", fmt_dist(s.dist_au()), n_planets)
+                                            } else {
+                                                fmt_dist(s.dist_au())
+                                            };
                                             (
                                                 s.name.to_string(),
-                                                fmt_dist(s.dist_au()),
+                                                sub,
                                                 s.rgb,
-                                                body_jump(s.pos(), crate::world::STAR_RADIUS_AU * km),
+                                                body_jump(s.pos(), world.system_radius_au(s.name) * km),
+                                            )
+                                        })
+                                        .collect(),
+                                ));
+                            }
+                            // 系外行星：按宜居带与否分组（宜居带是「尤其关注」的那一档）
+                            for (title, hz) in [("宜居带行星", true), ("其他系外行星", false)] {
+                                groups.push((
+                                    title,
+                                    world
+                                        .exoplanets
+                                        .iter()
+                                        .filter(|x| x.hz == hz && scene.exo_visible(x))
+                                        .map(|x| {
+                                            (
+                                                x.name.to_string(),
+                                                format!("距{} {}", x.parent, fmt_dist(x.a)),
+                                                x.rgb,
+                                                body_jump(x.pos(), x.rkm),
                                             )
                                         })
                                         .collect(),
@@ -1208,18 +1448,19 @@ impl SolarApp {
             })
             .response
             .rect;
-        panel_rects.push(r);
-
-        // 比例尺：等面板布局完成后按控制面板实际顶边定位
-        let bar_y = (controls_top - 24.0).max(rect.min.y + 60.0);
-        let layer = egui::LayerId::new(egui::Order::Foreground, Id::unique("scale_bar"));
-        draw::draw_scale_bar(&ui.ctx().layer_painter(layer), camera, rect, bar_y);
-
-        // 顶部居中的搜索 HUD：矩形并入面板区，指针落在上面时画布不响应悬停/点击
-        if let Some(s) = search.as_ref() {
-            let r = typeahead::hud(&ctx, catalog, s, *clock);
             panel_rects.push(r);
-        }
+
+            // 比例尺：等面板布局完成后按控制面板实际顶边定位
+            let bar_y = (controls_top - 24.0).max(rect.min.y + 60.0);
+            let layer = egui::LayerId::new(egui::Order::Foreground, Id::unique("scale_bar"));
+            draw::draw_scale_bar(&ui.ctx().layer_painter(layer), camera, rect, bar_y);
+
+            // 顶部居中的搜索 HUD：矩形并入面板区，指针落在上面时画布不响应悬停/点击
+            if let Some(s) = search.as_ref() {
+                let r = typeahead::hud(&ctx, catalog, s, *clock);
+                panel_rects.push(r);
+            }
+        } // end if !clean_map
 
         if let Some(key) = preset_clicked {
             self.apply_preset(&key, rect);
@@ -1266,4 +1507,15 @@ pub(crate) fn panel_frame(style: &egui::Style) -> egui::Frame {
     f.corner_radius = egui::CornerRadius::same(10);
     f.inner_margin = egui::Margin::same(12);
     f
+}
+
+/// 搜索跳转放宽恒星范围时，snap 到上一个预设档（25 / 50 / 100 / 全部）。
+/// 按钮行只有这四档；落到中间值会让四个按钮全灭，看起来像失控。
+fn snap_star_ly(ly: f64) -> f64 {
+    const PRESET_LY: [f64; 3] = [25.0, 50.0, 100.0];
+    PRESET_LY
+        .iter()
+        .copied()
+        .find(|p| ly <= *p)
+        .unwrap_or(f64::INFINITY)
 }
