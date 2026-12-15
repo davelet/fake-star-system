@@ -109,7 +109,7 @@ The camera is an orbit camera around a movable look-at point. You can rotate, pa
 | Orbit hover / jump | Hover an orbit to highlight and name it; left-click to fly to the body on that orbit |
 | 3D gizmo | Hover the lower-right axis widget to read world coordinates; click an axis to move the look-at point, click its centre to return to the Sun |
 | Type-to-search | Type letters anywhere; Enter/Space to jump, arrows to change selection, Esc to cancel |
-| Clean map | `Tab` toggles a distraction-free view: every panel, label, hint, scale bar and gizmo disappears, leaving only the map itself. Camera controls (drag, wheel, arrow keys, `+`/`-`, `0`) still work; press `Tab` again to restore the interface |
+| Clean map | `Tab` toggles a distraction-free view: every panel, hint, scale bar and gizmo disappears, while object and zone labels stay so you can still identify what you are looking at. Camera controls (drag, wheel, arrow keys, `+`/`-`, `0`) still work; press `Tab` again to restore the interface |
 | Exit | `Esc`, or the **关闭 (Esc)** button |
 
 A two-second opening camera move pushes in from the eight-planet overview to the inner solar system. Any drag, zoom or preset click interrupts it immediately.

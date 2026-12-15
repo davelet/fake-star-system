@@ -2528,7 +2528,15 @@ fn world_tables_from_external_json() {
         .find(|m| m.name.contains("月"))
         .expect("有月球");
     assert_eq!(moon.parent, "earth");
-    assert!(earth.x.abs() > 0.1, "地球 x 不应为零");
+    // 别单独查某个坐标分量：地球在公转，x=dist·cos(黄经) 会随日期穿过 0
+    //（12 月中旬 ≈0.099）。检验位置向量长度与日心距自洽，才是"位置有效"，
+    // 且不受测试运行日期影响。
+    let r = (earth.x * earth.x + earth.y * earth.y + earth.z * earth.z).sqrt();
+    assert!(
+        (r - earth.dist).abs() < 0.1,
+        "地球位置向量应与日心距自洽: r={r}, dist={}",
+        earth.dist
+    );
 }
 
 /// 嵌入的 gzip 解压后必须与源文件逐字节一致。
@@ -3407,17 +3415,36 @@ fn clean_map_hides_panels_but_keeps_scene() {
     assert!(!app.hits().is_empty(), "地图本体的可点目标应照常绘制");
 }
 
-/// 纯净模式连标签也收起：label_ok 是绘制/拾取共用的唯一口径。
+/// 纯净模式仍保留标签：没名字就认不出天体。label_ok 是绘制/拾取共用的唯一口径。
 #[test]
-fn clean_map_hides_labels() {
+fn clean_map_keeps_labels() {
     let normal = Scene::default();
     let clean = Scene {
         clean_map: true,
         ..Scene::default()
     };
     assert!(normal.label_ok(99), "常态应放全部标签");
-    assert!(!clean.label_ok(99), "纯净模式不放任何标签");
-    assert!(!clean.label_ok(8));
+    assert!(clean.label_ok(99), "纯净模式仍应放标签，否则认不出天体");
+    assert!(clean.label_ok(8));
+}
+
+/// 纯净模式：天体名称标签仍在 shapes 里，才能认出地图上的天体。
+#[test]
+fn clean_map_renders_object_labels() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    frame_events(&ctx, &mut app, 0.0, Vec::new());
+    frame_events(&ctx, &mut app, 0.1, tab_toggle());
+    assert!(app.clean_map());
+    let out = frame_events(&ctx, &mut app, 0.2, Vec::new());
+    let mut rows = Vec::new();
+    collect_text(&out.shapes, &mut rows);
+    let after_texts = texts(&rows);
+    assert!(
+        after_texts.iter().any(|t| t.contains("太阳")),
+        "纯净模式仍应渲染天体标签（如太阳）：{:?}",
+        after_texts
+    );
 }
 
 /// 纯净模式：打字搜索不启动，方向键平移照常；恢复后搜索重新可用。

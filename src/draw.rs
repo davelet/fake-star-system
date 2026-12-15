@@ -612,8 +612,9 @@ pub struct Scene {
     pub light_follow: bool,
     /// 暂停光行推进（光膜保持显示，只是不再扩大）
     pub light_paused: bool,
-    /// 纯净地图模式（Tab 切换）：隐藏一切 2D 叠加——标签、提示气泡、坐标系、
-    /// 区域带文字；面板/比例尺/搜索 HUD 由应用层一并收起。3D 地图本体照常绘制。
+    /// 纯净地图模式（Tab 切换）：隐藏交互性 2D 叠加——提示气泡、坐标系；
+    /// 面板/比例尺/搜索 HUD 由应用层一并收起。天体与区域标签照常显示，
+    /// 否则认不出地图上的天体。3D 地图本体照常绘制。
     pub clean_map: bool,
 }
 
@@ -654,10 +655,10 @@ impl Scene {
         self.show_exoplanets && (!self.exo_hz_only || p.hz) && p.parent_ly <= self.star_max_ly
     }
 
-    /// 这个优先级的标签放不放：`show_labels` 是总开关，`label_pri` 是密度，
-    /// 纯净地图模式下一律不放。
+    /// 这个优先级的标签放不放：`show_labels` 是总开关，`label_pri` 是密度。
+    /// 纯净地图模式仍放标签——标签是辨认天体的核心，不属于要收起的"功能"。
     pub fn label_ok(&self, pri: i32) -> bool {
-        !self.clean_map && self.show_labels && pri <= self.label_pri
+        self.show_labels && pri <= self.label_pri
     }
 }
 
@@ -2320,20 +2321,17 @@ fn draw_overlays(
     }
 
     // ---- 区域带 / 壳层标签（圈线已由黄道膜取代，只留文字锚点）----
-    // 纯净地图模式连锚点文字一并收起
-    if !scene.clean_map {
-        for z in crate::world::zones() {
-            ring_label(camera, painter, rect, (z.r0 + z.r1) * 0.5, z.name);
-        }
-        for sh in crate::world::shells() {
-            ring_label(camera, painter, rect, sh.r, sh.name);
-        }
+    // 这些是地图内容标注，纯净模式照常显示。
+    for z in crate::world::zones() {
+        ring_label(camera, painter, rect, (z.r0 + z.r1) * 0.5, z.name);
+    }
+    for sh in crate::world::shells() {
+        ring_label(camera, painter, rect, sh.r, sh.name);
     }
 
     // ---- 行星区缩成一点时的提示 ----
     let au_px = camera.au_per_px(&rect);
-    if !scene.clean_map
-        && 30.07 / au_px < 6.0
+    if 30.07 / au_px < 6.0
         && let Some(p) = camera.project(Vec3::ZERO, &rect)
     {
         painter.text(
