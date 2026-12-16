@@ -221,14 +221,20 @@ cargo test
 
 All three pass on the current tree (154 tests). Note that local clippy version matters: a lint added in Rust 1.100 flagged an older `chunks_exact_mut` call that Rust 1.97 accepted, so it is worth checking with a toolchain close to CI before tagging.
 
-GitHub Actions (`.github/workflows/ci.yml`) runs **only on `v*` tags** and on manual dispatch; ordinary branch pushes and pull requests do not trigger builds. A tagged run performs the quality gate, builds release binaries for Windows x64, Linux x64 and macOS ARM64, uploads them as artifacts, then creates a GitHub Release and attaches all three binaries. A release is therefore produced by:
+GitHub Actions (`.github/workflows/ci.yml`) runs the quality gate (fmt / clippy / test plus a wasm32 `cargo check`) on every branch push and pull request. A `v*` tag additionally builds release binaries for Windows x64, Linux x64 and macOS ARM64, uploads them as artifacts, then creates a GitHub Release and attaches all three binaries. A release is therefore produced by:
 
 ```bash
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.4.0
+git push origin v0.4.0
 ```
 
-The `v0.1.0` release and its three binaries are already published.
+Releases up to `v0.4.0` (adaptive quality tiers) are published with all three binaries.
+
+---
+
+## Roadmap and progress
+
+Long-term direction lives in [docs/roadmap.md](docs/roadmap.md) — the 2027 plan to make the whole experience open from a single URL in a WebGPU browser (A/B/C/D work packages, quarterly targets, metrics and risks). The current status of each work package is tracked in [docs/progress.md](docs/progress.md).
 
 ---
 
@@ -238,6 +244,6 @@ The `v0.1.0` release and its three binaries are already published.
 - Parker Solar Probe's orientation angles were solved from a single observation and are only as good as that observation; replacing them with JPL Horizons osculating elements would require updating the orientation test as well.
 - Sphere surfaces are procedural approximations intended for legibility, not photometric accuracy.
 - There is no persistent text search field yet — the type-to-search HUD is intentionally transient. A search box with clipboard paste could be a future addition.
-- Possible future work includes a high-precision ephemeris via `hifitime`/`anise`, installable packages through `cargo-packager`, and a WebAssembly build using eframe's native WASM support.
+- Possible future work includes a high-precision ephemeris via `hifitime`/`anise`, installable packages through `cargo-packager`, and the browser (WebAssembly/WebGPU) port tracked in [docs/roadmap.md](docs/roadmap.md).
 
 The project is a visualisation and exploration tool. It is not an astrodynamics engine, and its distances for interstellar probes are estimates for the 2026 timeframe rather than live telemetry.
