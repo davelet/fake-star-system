@@ -1,6 +1,14 @@
-# trunk 构建配置（roadmap A0.3）
+# trunk 构建配置（roadmap A0.3 / A0.7）
 # 本地预览：trunk serve（默认 http://127.0.0.1:8080）
 # 发布产物：trunk build → dist/
 [build]
 target = "index.html"
 dist = "dist"
+
+# A0.7：WebGPU 前置检测——无 WebGPU 时不进 wasm，只显示静态说明页。
+# 默认注入的 loader 无条件 import JS + wasm；这里换成条件加载：
+# 仅 navigator.gpu 存在时才动态 import。preload 同样置空，避免无谓预取。
+# 模板占位符只有 {base} / {js} / {wasm}（trunk 自动填充），其余大括号是字面量。
+pattern_script = "<script type=\"module\">if (navigator.gpu) { const m = await import('{base}{js}'); const wasm = await m.default({ module_or_path: '{base}{wasm}' }); window.wasmBindings = m; dispatchEvent(new CustomEvent(\"TrunkApplicationStarted\", { detail: wasm })); } else { document.getElementById(\"fallback\").hidden = false; document.getElementById(\"fake_star_system_canvas\").style.display = \"none\"; }</script>"
+pattern_preload = ""
+

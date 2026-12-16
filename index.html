@@ -11,7 +11,7 @@
     #fallback[hidden] { display: none; }
   </style>
   <!-- data-target-name 指向 lib cdylib 产物（bin 在 wasm 下只是空壳），wasm_start 从这里启动 -->
-  <link data-trunk rel="rust" href="Cargo.toml" data-target-name="fake_star_system" />
+  <link data-trunk rel="rust" href="Cargo.toml" data-target-name="fake_star_system" data-wasm-opt="z" />
 </head>
 <body>
   <canvas id="fake_star_system_canvas"></canvas>

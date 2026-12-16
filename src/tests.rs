@@ -4620,3 +4620,53 @@ fn quality_moon_orbits_respect_tier() {
         low.lines.len()
     );
 }
+
+/// A0.8 spike：`copy_texture_to_buffer` + `map_async` 异步回读跑通一次，
+/// 且全程不阻塞——回调由非阻塞 `PollType::Poll` 轮询驱动（wasm 上由浏览器
+/// 事件循环驱动，本测试证明「主线程不等待映射完成」的用法成立）。
+#[test]
+fn gpu_async_readback_nonblocking() {
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("无可用 GPU 适配器，跳过异步回读测试");
+        return;
+    };
+    let w = World::new();
+    let scene = Scene::default();
+    let cam = Camera::from_pose(Vec3::ZERO, 0.0, 0.0, Camera::dist_for_radius(3.6));
+    let side = 128.0f32;
+    let r = Rect::from_min_size(Pos2::ZERO, Vec2::new(side, side));
+    let sd = draw::build_scene(&cam, &scene, &w, r, 1.0);
+    let mut gpu = render3d::GpuState::new(&device, egui_wgpu::wgpu::TextureFormat::Rgba8UnormSrgb);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    gpu.render_readback_async(&device, &queue, &sd, move |px| {
+        let _ = tx.send(px);
+    });
+
+    // 非阻塞轮询：每轮 poll 只是「问一下 GPU 好了没」，绝不 wait——
+    // 这正是 wasm 主线程上浏览器事件循环替我们做的事。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let px = loop {
+        device.poll(egui_wgpu::wgpu::PollType::Poll).ok();
+        match rx.try_recv() {
+            Ok(px) => break px,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "异步回读 30s 未回调（map_async 挂了）"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("回调丢失"),
+        }
+    }
+    .expect("异步回读应回传像素");
+
+    let wpx = sd.width_px as usize;
+    assert_eq!(px.len(), wpx * wpx * 4, "回传尺寸应为紧密 RGBA8");
+    // 与同步版对拍：同一场景两次读取应逐像素一致
+    let sync_px = gpu
+        .render_readback(&device, &queue, &sd)
+        .expect("同步回读失败");
+    assert_eq!(px, sync_px, "异步回读与同步回读应逐像素一致");
+}

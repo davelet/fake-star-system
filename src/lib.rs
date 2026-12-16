@@ -8,6 +8,7 @@
 pub mod app;
 pub mod camera;
 pub mod draw;
+pub mod fonts;
 pub mod linalg;
 pub mod quality;
 pub mod render3d;

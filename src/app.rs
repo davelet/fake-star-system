@@ -167,6 +167,8 @@ fn hardware_from_cc(cc: &eframe::CreationContext<'_>) -> Hardware {
 impl SolarApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        // CJK 子集兜底（roadmap A0.5）：拉丁走默认字体，中文缺字落到子集
+        crate::fonts::install(&cc.egui_ctx);
         // 注入 wgpu 常驻资源（管线 / 球体网格 / 离屏目标）
         crate::render3d::install_gpu_state(cc);
         let mut app = Self::new_headless();

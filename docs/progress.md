@@ -16,10 +16,10 @@
 | A0.2 | 双目标 Cargo | ✅ | `crate-type=["cdylib","rlib"]` + wasm32 依赖块；`cargo check --target wasm32-unknown-unknown` 全目标通过 |
 | A0.3 | trunk 骨架 | ✅ | `index.html`（全屏 canvas + 无 WebGPU 兜底页）/ `Trunk.toml` / `src/web.rs` wasm 入口；`trunk build` / `trunk serve` 验收通过 |
 | A0.4 | 时间参数化（`days` 注入） | ✅ | `now_unix_s()` 双端时钟；`reposition(days)` 按需求解、`World.days` 缓存键、`with_days/set_days`；业务层零 `now_days()` 残留；双端对拍 + 切换刷新测试（156 项） |
-| A0.5 | CJK 字体子集 | ⬜ | 扫源码 + `world.json` + 动态字表 |
-| A0.6 | 崩溃路径分叉 | ⬜ | wasm 用 `console_error_panic_hook`，桌面保留 `crash.log` |
-| A0.7 | WebGPU 前置检测 | ⬜ | 不可用显示静态说明页 |
-| A0.8 | 体积/异步回读 spike | ⬜ | **go/no-go**：首包 ≤ 4 MB gzip、`map_async` 不阻塞主线程 |
+| A0.5 | CJK 字体子集 | ✅ | `assets/NotoSansSC-subset.otf` 358 KB / 1558 字符（预算 1 MB）；`tools/subset-font.py` 三路取材（源码中文串 + `world.json` + 动态字表），3 项验收测试（全量天体名不缺字 / 体积 / 动态字表）过 |
+| A0.6 | 崩溃路径分叉 | ✅ | wasm：`console_error_panic_hook` + 自定义错误页（藏 canvas 显 fallback），`?fauxpanic=1` 自检入口；桌面保留 `crash.log` 不动 |
+| A0.7 | WebGPU 前置检测 | ✅ | `Trunk.toml` 条件 loader：`navigator.gpu` 才动态 import wasm，否则只显静态说明页、不进 wasm；preload 置空 |
+| A0.8 | 体积/异步回读 spike | ✅ **GO** | 首包 gzip **3.04 MB** ≤ 4 MB（wasm -Oz 7.51 MB→gzip 3.16 MB + js 23 KB + html 1 KB，字体/数据均已打入 wasm）；`render_readback_async`（`map_async` + 回调，全程不 `wait_indefinitely`）非阻塞轮询测试过 |
 | A0.9 | CI 门禁时序前移 | ✅ | 分支 push / PR 跑门禁（含 wasm check），tag 只发 release |
 
 ## 跨期坑位记录
@@ -27,9 +27,9 @@
 - **windows-gnu + cdylib**：mingw ld 导出序号上限 65535，全量导出报 "export ordinal too large"。`.cargo/config.toml` 对 x86_64-pc-windows-gnu 加 `--exclude-all-symbols`；host 侧 cdylib 无消费者，wasm 走 wasm-ld 不受影响。
 - **CI 的 rustup**：`rust-toolchain.toml` 钉 `stable-x86_64-pc-windows-gnu`，新版 rustup 对裸 `rustup target add` 报 "target tuple in channel name"，须显式 `--toolchain stable`（门禁首跑拦下）。
 - **推送**：本机直连 GitHub 不通，push 走本机代理 127.0.0.1:7890；CI 状态可用 `git credential fill` 的 token 查认证 API（匿名限流 60 次/时）。
+- **trunk 的 wasm-opt 下载**：`trunk build --release` 强制跑 wasm-opt，但只从 GitHub release 下载 binaryen（本机直连/代理均超时）。绕法：npmmirror 装 npm `binaryen`（Node 版 wasm-opt 132），编译 shim 放 trunk 工具缓存 `%LOCALAPPDATA%/trunkrs/trunk/cache/wasm-opt-version_131/bin/wasm-opt.exe` 转发参数即可命中。`tools/.cache/` 为此类本地缓存（源字体 / npm 包 / shim），已 gitignore。另外 `index.html` 的 `data-wasm-opt` 属性：`"0"` = 跳过优化（测未优化上限用），`"z"` = -Oz（生产档）。
 
 ## 下一步（按 roadmap 顺序）
 
-1. A0.5 CJK 字体子集（扫源码 + `world.json` + 动态字表，≤ 1 MB）
-2. A0.6 崩溃路径分叉 + A0.7 WebGPU 前置检测完善
-3. A0.8 体积/异步回读 spike（**go/no-go**：首包 ≤ 4 MB gzip、`map_async` 不阻塞主线程），不达标即调 A3.3 目标或砍 A2.2
+1. A0 收尾归档后进入 A1（wasm 运行时主线：egui WebRunner 接入、帧循环与输入、时间轴 `t=` 深链——依赖 A0.4 的 `days` 注入）
+2. A1 后评估 A2（导出/截图，基于 A0.8 的 `render_readback_async`）与 A3（发布流水线：trunk 产物挂 GitHub Pages/Release）

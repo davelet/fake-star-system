@@ -1892,16 +1892,14 @@ impl GpuState {
         }
     }
 
-    /// 测试用：把一帧场景渲染到离屏目标并回读成 RGBA8（`width_px × height_px`）。
-    ///
-    /// 没有可用适配器（无 GPU / 无驱动）时返回 `None`，调用方跳过即可。
-    #[cfg(test)]
-    pub fn render_readback(
+    /// 渲染一帧到离屏目标并录制 copy_texture_to_buffer，提交后返回
+    /// （回读缓冲, 行距 pitch, 有效行宽 row, 高 h）。
+    fn encode_readback_pass(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scene: &SceneData,
-    ) -> Option<Vec<u8>> {
+    ) -> (wgpu::Buffer, usize, usize, u32) {
         let w = scene.width_px;
         let h = scene.height_px;
         self.ensure_targets(device, w, h);
@@ -1950,6 +1948,20 @@ impl GpuState {
             },
         );
         queue.submit(Some(encoder.finish()));
+        (readback, pitch, row, h)
+    }
+
+    /// 测试用（同步版）：把一帧场景渲染到离屏目标并回读成 RGBA8（`width_px × height_px`）。
+    ///
+    /// 没有可用适配器（无 GPU / 无驱动）时返回 `None`，调用方跳过即可。
+    #[cfg(test)]
+    pub fn render_readback(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &SceneData,
+    ) -> Option<Vec<u8>> {
+        let (readback, pitch, row, _h) = self.encode_readback_pass(device, queue, scene);
         let (tx, rx) = std::sync::mpsc::channel();
         readback
             .slice(..)
@@ -1960,14 +1972,32 @@ impl GpuState {
         if !rx.recv().ok()? {
             return None;
         }
-        let raw = readback.slice(..).get_mapped_range().ok()?;
-        let data: Vec<u8> = raw
-            .chunks_exact(pitch)
-            .flat_map(|r| r[..row].iter().copied())
-            .collect();
-        drop(raw);
-        readback.unmap();
-        Some(data)
+        Some(take_mapped_pixels(&readback, pitch, row))
+    }
+
+    /// A0.8 spike：离屏纹理**异步**回读（`copy_texture_to_buffer` + `map_async`），
+    /// 结果经 `on_done` 回调返回，不阻塞调用线程——这是 A2.2 截图导出的底层路径。
+    ///
+    /// 回调触发方式按后端分叉，本函数内部**绝不** `poll(wait_indefinitely)`：
+    /// - wasm（WebGPU 后端）：`map_async` 挂在 `GPUBuffer.mapAsync` promise 上，
+    ///   浏览器事件循环完成映射后触发回调，主线程全程不等待；
+    /// - native（wgpu-core 后端）：调用方任意时刻 `device.poll(...)` 驱动回调
+    ///   （测试里用非阻塞的 `PollType::Poll` 轮询即可）。
+    pub fn render_readback_async(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &SceneData,
+        on_done: impl FnOnce(Option<Vec<u8>>) + wgpu::WasmNotSend + 'static,
+    ) {
+        let (readback, pitch, row, _h) = self.encode_readback_pass(device, queue, scene);
+        let buf = readback.clone();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let data = res.ok().map(|_| take_mapped_pixels(&buf, pitch, row));
+                on_done(data);
+            });
     }
 
     /// 把场景数据写进 GPU 缓冲并录制一次完整的场景渲染（清屏 → 各图层按序绘制）。
@@ -2145,4 +2175,23 @@ pub fn unit_sphere_radius_px(radius_au: f64, dist_au: f64, height_px: f64) -> f6
     // 角半径 → 像素（fov 50°）
     let half = (crate::camera::FOV_Y * 0.5).tan() * dist_au.max(1e-30);
     radius_au / half * (height_px * 0.5)
+}
+
+/// 映射完成后把回读缓冲收敛成紧密 RGBA8（去掉 256 对齐的行填充）并 unmap。
+fn take_mapped_pixels(readback: &wgpu::Buffer, pitch: usize, row: usize) -> Vec<u8> {
+    let raw = readback.slice(..).get_mapped_range();
+    let guard = match raw {
+        Ok(g) => g,
+        Err(_) => {
+            readback.unmap();
+            return Vec::new();
+        }
+    };
+    let data: Vec<u8> = guard
+        .chunks_exact(pitch)
+        .flat_map(|r| r[..row].iter().copied())
+        .collect();
+    drop(guard);
+    readback.unmap();
+    data
 }

@@ -1,5 +1,7 @@
 /target
 /dist
+# 字体子集工具的缓存（8.3 MB 源字体 / npm binaryen / wasm-opt shim），不入库
+/tools/.cache/
 /.workbuddy/
 # 审查/笔记类工具的导出文件，不进仓库
 *.miora
