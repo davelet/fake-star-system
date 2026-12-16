@@ -914,12 +914,13 @@ pub fn build_scene_with(
             if !(ORBIT_DRAW_MIN_PX..=ORBIT_DRAW_MAX_PX).contains(&r_px) {
                 continue;
             }
-            let pts = orbit_points_step(b, camera, rect, q.orbit_step_px, major_max_segs);
+            let pts =
+                orbit_points_step(b, camera, rect, world.days, q.orbit_step_px, major_max_segs);
             sd.push_polyline(&pts, b.rgb, ORBIT_ALPHA);
         }
         // 绕日探测器（帕克）的椭圆轨道；星际飞离的探测器没有 elem，跳过。
-        // 时刻每帧取一次给所有绕日探测器共用——采样起点只是相位，不必各算一次。
-        let days = crate::world::now_days();
+        // 采样相位取 world.days（时间参数化后不再各帧读时钟）。
+        let days = world.days;
         for pr in &world.probes {
             let Some(e) = pr.elem else {
                 continue;
@@ -958,6 +959,7 @@ pub fn build_scene_with(
                         parent.pos(),
                         camera,
                         rect,
+                        world.days,
                         q.orbit_step_px,
                         q.orbit_max_segs,
                     );
@@ -992,6 +994,7 @@ pub fn build_scene_with(
                         p.parent_pos,
                         camera,
                         rect,
+                        world.days,
                         q.orbit_step_px,
                         q.orbit_max_segs,
                     );
@@ -1110,6 +1113,7 @@ fn orbit_points_step(
     b: &crate::world::Body,
     camera: &Camera,
     rect: Rect,
+    days: f64,
     step_px: f64,
     max_segs: usize,
 ) -> Vec<Vec3> {
@@ -1117,7 +1121,7 @@ fn orbit_points_step(
     // 采样步长锁在 ~3px，兼顾大圆（弧长）和远景（压缩）
     let segs = ((TAU * r_px / step_px) as usize).clamp(128, max_segs.max(128));
     match b.elem {
-        Some(e) => e.sample_orbit(segs, crate::world::now_days()),
+        Some(e) => e.sample_orbit(segs, days),
         None => (0..=segs)
             .map(|i| {
                 let a = i as f64 / segs as f64 * TAU;
@@ -1149,12 +1153,14 @@ fn probe_orbit_points_step(
 
 /// 绕母心的轨道折线（卫星与系外行星共用）：母心要素采样后平移到母星当前位置。
 /// `a` 为半长轴（AU），`elem` 为局部轨道要素。
+#[allow(clippy::too_many_arguments)]
 fn moon_orbit_points_step(
     a: f64,
     elem: Option<crate::world::Elements>,
     parent: Vec3,
     camera: &Camera,
     rect: Rect,
+    days: f64,
     step_px: f64,
     max_segs: usize,
 ) -> Vec<Vec3> {
@@ -1162,7 +1168,7 @@ fn moon_orbit_points_step(
     let segs = ((TAU * r_px / step_px) as usize).clamp(64, max_segs.max(64));
     match elem {
         Some(e) => e
-            .sample_orbit(segs, crate::world::now_days())
+            .sample_orbit(segs, days)
             .into_iter()
             .map(|p| p + parent)
             .collect(),
@@ -1297,7 +1303,14 @@ pub(crate) fn orbit_at(
             b.name,
             b.rgb,
             b.pos(),
-            orbit_points_step(b, camera, rect, ORBIT_PICK_STEP_PX, ORBIT_PICK_MAX_SEGS),
+            orbit_points_step(
+                b,
+                camera,
+                rect,
+                world.days,
+                ORBIT_PICK_STEP_PX,
+                ORBIT_PICK_MAX_SEGS,
+            ),
         );
     }
     if scene.show_moons {
@@ -1318,6 +1331,7 @@ pub(crate) fn orbit_at(
                     parent,
                     camera,
                     rect,
+                    world.days,
                     ORBIT_PICK_STEP_PX,
                     ORBIT_PICK_MAX_SEGS,
                 ),
@@ -1344,6 +1358,7 @@ pub(crate) fn orbit_at(
                     p.parent_pos,
                     camera,
                     rect,
+                    world.days,
                     ORBIT_PICK_STEP_PX,
                     ORBIT_PICK_MAX_SEGS,
                 ),
@@ -1363,12 +1378,12 @@ pub(crate) fn orbit_at(
             pr.name,
             pr.rgb,
             pr.pos(),
-            // 拾取不在乎起始相位（整条椭圆是同一个点集），给 0 就不必为每次悬停读一次时钟。
+            // 拾取不在乎起始相位（整条椭圆是同一个点集），直接用 world.days。
             probe_orbit_points_step(
                 pr,
                 camera,
                 rect,
-                0.0,
+                world.days,
                 ORBIT_PICK_STEP_PX,
                 ORBIT_PICK_MAX_SEGS,
             ),

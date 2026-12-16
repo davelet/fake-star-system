@@ -1007,33 +1007,37 @@ fn focus_body_zooms_onto_the_body() {
 /// 小卫星（半径十几公里）也得跳到跟前：允许比滚轮下限更近，但不进表面。
 #[test]
 fn focus_works_for_tiny_moons() {
-    let world = World::new();
-    let moon = world
-        .moons
-        .iter()
-        .min_by(|a, b| a.rkm.total_cmp(&b.rkm))
-        .expect("应有卫星");
     let r = rect();
     let mut app = SolarApp::new_headless();
-    app.focus_body(moon.pos());
+    // 与 app 同一时刻取卫星（A0.4 后位置按 days 求值，focus_body 按位置认天体）
+    let (moon_name, moon_pos, moon_rkm) = {
+        let m = app
+            .world()
+            .moons
+            .iter()
+            .min_by(|a, b| a.rkm.total_cmp(&b.rkm))
+            .expect("应有卫星");
+        (m.name, m.pos(), m.rkm)
+    };
+    app.focus_body(moon_pos);
     let c = app.camera_state();
     assert!(
         c.fly_dist < camera::DIST_MIN,
         "{} 的特写距离 {:.3e} 应比滚轮下限更近",
-        moon.name,
+        moon_name,
         c.fly_dist
     );
     assert!(
-        c.fly_dist > moon.rkm / crate::world::AU_KM * 2.0,
+        c.fly_dist > moon_rkm / crate::world::AU_KM * 2.0,
         "{} 不该跳进表面内部",
-        moon.name
+        moon_name
     );
     let px = render3d::unit_sphere_radius_px(
-        moon.rkm / crate::world::AU_KM,
+        moon_rkm / crate::world::AU_KM,
         c.fly_dist,
         r.height() as f64,
     );
-    assert!(px > 40.0, "{} 应有 {px:.1}px 半径的特写", moon.name);
+    assert!(px > 40.0, "{} 应有 {px:.1}px 半径的特写", moon_name);
 }
 
 /// 特写距离（含比滚轮下限更近的）也必须能正常出图，不出现 NaN。
@@ -1582,10 +1586,7 @@ fn orbit_hover_picks_the_right_body() {
         .expect("数据里应有地球");
 
     // 地球轨道上的点：应命中地球
-    let pts = earth
-        .elem
-        .expect("地球应有轨道要素")
-        .sample_orbit(720, crate::world::now_days());
+    let pts = earth.elem.expect("地球应有轨道要素").sample_orbit(720, 0.0);
     // 取离地球当前位置最远的那个椭圆点（对侧），确保点到的不是行星本体
     let far_pt = pts
         .iter()
@@ -1634,7 +1635,7 @@ fn parker_orbit_line_is_drawn_and_pickable() {
     let e = p.elem.unwrap();
 
     // 取轨道上远离太阳的一点（远日点一侧），确保拾到的不是太阳/行星
-    let pts = e.sample_orbit(360, crate::world::now_days());
+    let pts = e.sample_orbit(360, 0.0);
     let far = pts
         .iter()
         .copied()
@@ -1834,7 +1835,7 @@ fn giant_orbit_highlight_shares_the_pick_projection() {
     let pts = neptune
         .elem
         .expect("海王星应有六根数")
-        .sample_orbit(2048, crate::world::now_days());
+        .sample_orbit(2048, 0.0);
     let probe = pts
         .iter()
         .filter_map(|w| cam.project(*w, &r))
@@ -2086,26 +2087,35 @@ fn click_orbit_jumps_to_that_body() {
     assert!(!cam.flying, "启动推镜应已结束");
 
     let r = rect();
-    let world = World::new();
-    let earth = world.body("earth");
     let scene = Scene::default();
     let panels = app.panel_rects().to_vec();
 
-    // 在地球轨道上找一个屏幕点：不在面板下、不贴着标签/标记，且拾取结果确实是地球轨道
-    let pts = earth
+    // 在地球轨道上找一个屏幕点：不在面板下、不贴着标签/标记，且拾取结果确实是地球轨道。
+    // 世界取 app 的（A0.4 后位置按 days 求值，须与拾取同一时刻）。
+    let pts = app
+        .world()
+        .body("earth")
         .elem
         .expect("地球应有六根数")
-        .sample_orbit(720, crate::world::now_days());
+        .sample_orbit(720, 0.0);
     let probe = pts
         .iter()
         .filter_map(|w| cam.project(*w, &r))
         .find(|p| {
             !panels.iter().any(|q| q.contains(*p))
                 && app.hits().iter().all(|h| !h.rect.expand(8.0).contains(*p))
-                && draw::orbit_at(&cam, &world, &scene, r, *p, crate::app::ORBIT_HOVER_TOL)
-                    .is_some_and(|h| h.name == "地球")
+                && draw::orbit_at(
+                    &cam,
+                    app.world(),
+                    &scene,
+                    r,
+                    *p,
+                    crate::app::ORBIT_HOVER_TOL,
+                )
+                .is_some_and(|h| h.name == "地球")
         })
         .expect("应能在地球轨道上找到一处可点的空位");
+    let want = app.world().body("earth").pos();
 
     let press = |p: Pos2, down: bool| {
         vec![
@@ -2122,7 +2132,6 @@ fn click_orbit_jumps_to_that_body() {
     frame_events(&ctx, &mut app, 6.02, press(probe, false));
 
     let c = app.camera_state();
-    let want = earth.pos();
     assert!(
         (c.fly_target - want).length() < 1e-9,
         "点轨道应跳到地球: fly_target={:?} want={want:?}",

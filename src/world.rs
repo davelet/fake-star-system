@@ -552,13 +552,27 @@ pub fn days_since_j2000(unix_s: f64) -> f64 {
     (unix_s - J2000_UNIX_S) / 86_400.0
 }
 
-/// 当前时刻距 J2000 的天数。
+/// 当前 unix 秒（业务层唯一时钟入口，roadmap A0.4）。
+/// wasm32 上 `SystemTime::now()` 会直接 panic，浏览器侧走 `js_sys::Date`。
+pub fn now_unix_s() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now() / 1000.0
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(J2000_UNIX_S)
+    }
+}
+
+/// 当前时刻距 J2000 的天数。业务层只在 [`World::new`] 取一次时钟，
+/// 其余一律使用注入的 `days`（[`World::days`] / [`World::set_days`]），
+/// 桌面与浏览器在同一 `days` 下必须逐项一致。
 pub fn now_days() -> f64 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(J2000_UNIX_S);
-    days_since_j2000(now)
+    days_since_j2000(now_unix_s())
 }
 
 /* ============================ 外部数据装载 ============================ */
@@ -1167,6 +1181,10 @@ fn build_galaxy(g: GalaxyJson) -> Galaxy {
 
 /// 解压内嵌数据并构建天体表。打包期已校验 JSON 语法，
 /// 这里解析失败属程序/数据缺陷，直接 panic（进 crash.log）。
+///
+/// 时变位置（有轨道的 bodies / moons / probes / exoplanets）**不在这烘焙**，
+/// 占位为零、由 [`reposition`] 按注入的 `days` 求解（roadmap A0.4）：
+/// 时间不再藏在装载期，同一 `days` 桌面/浏览器逐项一致。
 fn load_tables() -> Tables {
     use std::io::Read;
 
@@ -1176,18 +1194,19 @@ fn load_tables() -> Tables {
         .expect("解压内嵌 world.json.gz 失败");
     let raw: WorldJson = serde_json::from_str(&json).expect("解析内嵌 world.json 失败");
 
-    let days = now_days();
-
     let mut bodies: Vec<Body> = raw
         .bodies
         .into_iter()
         .map(|b| {
             let elem = body_elements(&b);
             let ring = build_ring(&b);
-            let pos = elem.map(|e| e.position_at(days)).unwrap_or_else(|| {
+            // 有轨道：位置时变，留给 reposition；无轨道：静态定位烘一次
+            let pos = if elem.is_some() {
+                Vec3::ZERO
+            } else {
                 let l = b.lon_deg.to_radians();
                 Vec3::new(b.dist_au * l.cos(), -b.dist_au * l.sin(), 0.0)
-            });
+            };
             Body {
                 id: leak(b.id),
                 name: leak(b.name),
@@ -1217,19 +1236,10 @@ fn load_tables() -> Tables {
         sun.elem = None;
     }
 
-    let by_id = |id: &str| -> Vec3 {
-        bodies
-            .iter()
-            .find(|b| b.id == id)
-            .map(|b| b.pos())
-            .unwrap_or(Vec3::ZERO)
-    };
-
     let moons = raw
         .moons
         .into_iter()
         .map(|m| {
-            let parent = by_id(&m.parent);
             let a = m.a_au;
             let el = Elements {
                 a,
@@ -1239,7 +1249,6 @@ fn load_tables() -> Tables {
                 argp_deg: opt_f64(m.argp_deg, 0.0),
                 m0_deg: opt_f64(m.m0_deg, m.ang_deg),
             };
-            let rel = el.position_at(days);
             let period_d = opt_f64(m.period_d, 0.0);
             Moon {
                 name: leak(m.name),
@@ -1249,9 +1258,10 @@ fn load_tables() -> Tables {
                 a,
                 rkm: m.rkm,
                 rgb: m.rgb,
-                x: parent.x + rel.x,
-                y: parent.y + rel.y,
-                z: parent.z + rel.z,
+                // 时变：reposition 按 days 求解（母星新位置 + 相对位置）
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
                 elem: Some(el),
                 period_d,
                 tidal_lock: m.tidal_lock.unwrap_or(false),
@@ -1275,10 +1285,8 @@ fn load_tables() -> Tables {
                 m0_deg: opt_f64(p.m0_deg, 0.0),
             });
             let (dist, x, y, z) = match elem {
-                Some(e) => {
-                    let pos = e.position_at(days);
-                    (pos.length(), pos.x, pos.y, pos.z)
-                }
+                // 绕日探测器：时变，reposition 按 days 求解（含 dist = |pos|）
+                Some(_) => (0.0, 0.0, 0.0, 0.0),
                 None => {
                     // 无轨道时必须有完整的静态定位三件套，否则明确失败
                     let (Some(dist_au), Some(ra_h), Some(dec_deg)) = (p.dist_au, p.ra_h, p.dec_deg)
@@ -1353,7 +1361,7 @@ fn load_tables() -> Tables {
                 // 相位只是让同系统行星错开，没有观测约束；缺省按名字哈希撒开
                 m0_deg: opt_f64(p.m0_deg, name_hash_deg(&p.name)),
             };
-            let rel = el.position_at(days);
+            // 母星静止：parent_pos 装载期烘一次；自身位置时变，留给 reposition
             let parent_pos = parent.pos();
             ExoPlanet {
                 name: leak(p.name),
@@ -1370,9 +1378,10 @@ fn load_tables() -> Tables {
                 note: leak(p.note),
                 rgb: p.rgb,
                 pri: p.pri,
-                x: parent_pos.x + rel.x,
-                y: parent_pos.y + rel.y,
-                z: parent_pos.z + rel.z,
+                // 时变：reposition 按 days 求解（parent_pos + 局部轨道偏移）
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
                 elem: Some(el),
             }
         })
@@ -1463,6 +1472,57 @@ fn load_tables() -> Tables {
     }
 }
 
+/// 按 `days` 重算全部时变位置（roadmap A0.4 的位置求解唯一入口）：
+/// - bodies：有轨道的取 `elem.position_at(days)`（太阳无轨道、天然跳过）
+/// - moons：母星**新**位置 + 相对轨道偏移
+/// - probes：绕日探测器位置与 `dist = |pos|`（星际探测器无轨道、静态）
+/// - exoplanets：`parent_pos`（母星静止不变）+ 相对轨道偏移
+fn reposition(
+    bodies: &mut [Body],
+    moons: &mut [Moon],
+    probes: &mut [Probe],
+    exoplanets: &mut [ExoPlanet],
+    days: f64,
+) {
+    for b in bodies.iter_mut() {
+        let Some(e) = b.elem else { continue };
+        let p = e.position_at(days);
+        b.x = p.x;
+        b.y = p.y;
+        b.z = p.z;
+    }
+    let parent_pos = |id: &str| -> Vec3 {
+        bodies
+            .iter()
+            .find(|b| b.id == id)
+            .map(|b| b.pos())
+            .unwrap_or(Vec3::ZERO)
+    };
+    for m in moons.iter_mut() {
+        let Some(e) = m.elem else { continue };
+        let p = parent_pos(m.parent);
+        let rel = e.position_at(days);
+        m.x = p.x + rel.x;
+        m.y = p.y + rel.y;
+        m.z = p.z + rel.z;
+    }
+    for pr in probes.iter_mut() {
+        let Some(e) = pr.elem else { continue };
+        let p = e.position_at(days);
+        pr.x = p.x;
+        pr.y = p.y;
+        pr.z = p.z;
+        pr.dist = p.length();
+    }
+    for x in exoplanets.iter_mut() {
+        let Some(e) = x.elem else { continue };
+        let rel = e.position_at(days);
+        x.x = x.parent_pos.x + rel.x;
+        x.y = x.parent_pos.y + rel.y;
+        x.z = x.parent_pos.z + rel.z;
+    }
+}
+
 /// 由名字派生的确定性角度（0~360°）：给缺省轨道相位用，保证每次启动布局一致。
 fn name_hash_deg(name: &str) -> f64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1474,6 +1534,9 @@ fn name_hash_deg(name: &str) -> f64 {
 }
 
 pub struct World {
+    /// 全部 `pos` 对应的时刻（距 J2000 天数）——位置缓存键（roadmap A0.4）。
+    /// 深链 `t=` / 时间轴拖动都通过 [`World::set_days`] 切换。
+    pub days: f64,
     pub bodies: Vec<Body>,
     pub moons: Vec<Moon>,
     pub probes: Vec<Probe>,
@@ -1495,18 +1558,46 @@ impl Default for World {
 }
 
 impl World {
+    /// 以「现在」建世界。业务层唯一允许读时钟的地方，其余用注入的 `days`。
     pub fn new() -> Self {
+        Self::with_days(now_days())
+    }
+
+    /// 以给定时刻建世界：同一 `days` 下位置确定，桌面/浏览器逐项一致。
+    pub fn with_days(days: f64) -> Self {
         let t = &*TABLES;
+        let mut bodies = t.bodies.clone();
+        let mut moons = t.moons.clone();
+        let mut probes = t.probes.clone();
+        let mut exoplanets = t.exoplanets.clone();
+        reposition(&mut bodies, &mut moons, &mut probes, &mut exoplanets, days);
         Self {
-            bodies: t.bodies.clone(),
-            moons: t.moons.clone(),
-            probes: t.probes.clone(),
+            days,
+            bodies,
+            moons,
+            probes,
             stars: t.stars.clone(),
-            exoplanets: t.exoplanets.clone(),
+            exoplanets,
             galaxies: t.galaxies.clone(),
             milky_way: t.milky_way,
             belt: t.belt.clone(),
         }
+    }
+
+    /// 切换时刻：重算 bodies/moons/probes/exoplanets 的位置。
+    /// `days` 未变则原样不动（缓存键语义）。
+    pub fn set_days(&mut self, days: f64) {
+        if days == self.days {
+            return;
+        }
+        reposition(
+            &mut self.bodies,
+            &mut self.moons,
+            &mut self.probes,
+            &mut self.exoplanets,
+            days,
+        );
+        self.days = days;
     }
 
     pub fn body(&self, id: &str) -> &Body {
@@ -1871,7 +1962,7 @@ mod tests {
             argp_deg: 40.0,
             m0_deg: 10.0,
         };
-        let pts = e.sample_orbit(64, now_days());
+        let pts = e.sample_orbit(64, 0.0);
         assert_eq!(pts.len(), 65);
         // 半径应在 [a(1-e), a(1+e)] 内
         for p in &pts {
@@ -2170,5 +2261,87 @@ mod tests {
             1.0,
             "出了盘就是完整的一张旋涡盘"
         );
+    }
+
+    /// roadmap A0.4 验收：同一 days 下位置确定——桌面/浏览器逐项对拍一致。
+    #[test]
+    fn world_positions_deterministic_for_same_days() {
+        let days = 1234.5;
+        let a = World::with_days(days);
+        let b = World::with_days(days);
+        assert_eq!(a.days, b.days);
+        for (x, y) in a.bodies.iter().zip(b.bodies.iter()) {
+            assert_eq!((x.x, x.y, x.z), (y.x, y.y, y.z), "body {}", x.name);
+        }
+        for (x, y) in a.moons.iter().zip(b.moons.iter()) {
+            assert_eq!((x.x, x.y, x.z), (y.x, y.y, y.z), "moon {}", x.name);
+        }
+        for (x, y) in a.probes.iter().zip(b.probes.iter()) {
+            assert_eq!((x.x, x.y, x.z), (y.x, y.y, y.z), "probe {}", x.name);
+        }
+        for (x, y) in a.exoplanets.iter().zip(b.exoplanets.iter()) {
+            assert_eq!((x.x, x.y, x.z), (y.x, y.y, y.z), "exo {}", x.name);
+        }
+    }
+
+    /// roadmap A0.4 验收：切换 days 后 bodies / moons / exoplanets 的 pos 同步刷新，
+    /// 且逐项等于 `position_at(days)`（moons 叠母星新位置、exoplanets 叠静止 parent_pos）。
+    #[test]
+    fn set_days_refreshes_positions() {
+        let mut w = World::with_days(0.0);
+        let earth_at_0 = w.body("earth").pos();
+        let days = 1000.0;
+        w.set_days(days);
+        assert_eq!(w.days, days);
+
+        // 位置确实动了
+        assert!(
+            w.body("earth").pos().distance(earth_at_0) > 0.01,
+            "地球应随时间移动"
+        );
+
+        for b in w.bodies.iter().filter(|b| b.elem.is_some()) {
+            let want = b.elem.unwrap().position_at(days);
+            assert!(
+                b.pos().distance(want) < 1e-9,
+                "body {} 位置与 position_at 不符",
+                b.name
+            );
+        }
+        for m in w.moons.iter().filter(|m| m.elem.is_some()) {
+            let parent = w.body(m.parent).pos();
+            let want = parent + m.elem.unwrap().position_at(days);
+            assert!(
+                m.pos().distance(want) < 1e-9,
+                "moon {} 应在母星新位置 + 轨道偏移",
+                m.name
+            );
+        }
+        for x in w.exoplanets.iter().filter(|x| x.elem.is_some()) {
+            let want = x.parent_pos + x.elem.unwrap().position_at(days);
+            assert!(
+                x.pos().distance(want) < 1e-9,
+                "exo {} 应在 parent_pos + 轨道偏移",
+                x.name
+            );
+        }
+        for p in w.probes.iter().filter(|p| p.elem.is_some()) {
+            let want = p.elem.unwrap().position_at(days);
+            assert!(
+                p.pos().distance(want) < 1e-9,
+                "probe {} 位置与 position_at 不符",
+                p.name
+            );
+            assert!(
+                (p.dist - want.length()).abs() < 1e-9,
+                "probe {} dist 应随位置刷新",
+                p.name
+            );
+        }
+
+        // 缓存键语义：days 不变则不动
+        let before = w.body("earth").pos();
+        w.set_days(days);
+        assert_eq!(w.body("earth").pos(), before);
     }
 }

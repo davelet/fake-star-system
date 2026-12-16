@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>fake star system</title>
+  <style>
+    html, body { margin: 0; padding: 0; height: 100%; background: #0b0e14; overflow: hidden; }
+    #fake_star_system_canvas { width: 100vw; height: 100vh; display: block; outline: none; }
+    #fallback { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; padding: 2rem; color: #c8d2e0; font-family: system-ui, sans-serif; text-align: center; }
+    #fallback[hidden] { display: none; }
+  </style>
+  <!-- data-target-name 指向 lib cdylib 产物（bin 在 wasm 下只是空壳），wasm_start 从这里启动 -->
+  <link data-trunk rel="rust" href="Cargo.toml" data-target-name="fake_star_system" />
+</head>
+<body>
+  <canvas id="fake_star_system_canvas"></canvas>
+  <div id="fallback" hidden>
+    <div>
+      <h1>fake star system</h1>
+      <p>需要支持 WebGPU 的浏览器（Chrome / Edge 113+、Firefox 141+、Safari 26+）。<br />
+         当前浏览器未检测到 WebGPU，请更换浏览器后重试。</p>
+    </div>
+  </div>
+  <script>
+    if (!navigator.gpu) {
+      document.getElementById("fallback").hidden = false;
+      document.getElementById("fake_star_system_canvas").style.display = "none";
+    }
+  </script>
+</body>
+</html>

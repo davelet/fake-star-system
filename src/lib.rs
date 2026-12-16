@@ -15,6 +15,9 @@ pub mod sky;
 pub mod typeahead;
 pub mod world;
 
+#[cfg(target_arch = "wasm32")]
+mod web;
+
 #[cfg(test)]
 mod tests;
 

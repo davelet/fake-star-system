@@ -1,0 +1,6 @@
+# trunk 构建配置（roadmap A0.3）
+# 本地预览：trunk serve（默认 http://127.0.0.1:8080）
+# 发布产物：trunk build → dist/
+[build]
+target = "index.html"
+dist = "dist"

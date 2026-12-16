@@ -537,6 +537,13 @@ impl SolarApp {
         self.camera
     }
 
+    /// 暴露世界表供测试断言。时间参数化（A0.4）后位置按 `days` 求值，
+    /// 测试必须与 app 用同一时刻，不得再自行 `World::new()` 对拍。
+    #[cfg(test)]
+    pub fn world(&self) -> &World {
+        &self.world
+    }
+
     /// 自动跟踪是否开启（测试断言用）。
     #[cfg(test)]
     pub fn light_follow(&self) -> bool {
