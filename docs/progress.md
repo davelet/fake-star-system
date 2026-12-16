@@ -22,6 +22,12 @@
 | A0.8 | 体积/异步回读 spike | ✅ **GO** | 首包 gzip **3,185,249 B = 3.185 MB（十进制）= 3.04 MiB** ≤ 4 MB，余量约 0.8 MB（十进制口径：wasm -Oz 3.161 MB + js 0.023 MB + html 0.001 MB；字体/数据均已打入 wasm）；`render_readback_async`（`map_async` + 回调，全程不 `wait_indefinitely`）非阻塞轮询测试过。**浏览器实机验收**（headless Edge + Node 冒烟，证据 `docs/evidence/`）：首帧出画面、中文不缺字、`?fauxpanic=1` 出错误页三项全过；Node 实例化冒烟排除 binaryen 132 与 wasm-bindgen 0.2.130 版本不匹配风险 |
 | A0.9 | CI 门禁时序前移 | ✅ | 分支 push / PR 跑门禁（含 wasm check），tag 只发 release |
 
+### A1（Q1：可用）
+
+| 编号 | 工作 | 状态 | 备注 |
+|---|---|---|---|
+| A1.1 | 初始化三态 | ✅ | `ok` / `no-webgpu` / `adapter-failed` 三态分流：`index.html` 同步脚本拦 `!navigator.gpu` 与自检态，Trunk loader 补 `requestAdapter()` → `requestDevice()` 双探测（探测不过不进 wasm）；文案含浏览器版本建议（Chrome/Edge 113+、Firefox 141+、Safari 26+）与 adapter-failed 四条排查清单；`?fauxno=1` / `?fauxadapter=1` 自检入口；四态截图存 `docs/evidence/a1-*.png`（adapter-failed 真机 `--disable-gpu` 与自检两条路径字节一致） |
+
 ## 跨期坑位记录
 
 - **windows-gnu + cdylib**：mingw ld 导出序号上限 65535，全量导出报 "export ordinal too large"。`.cargo/config.toml` 对 x86_64-pc-windows-gnu 加 `--exclude-all-symbols`；host 侧 cdylib 无消费者，wasm 走 wasm-ld 不受影响。
@@ -29,7 +35,10 @@
 - **推送**：本机直连 GitHub 不通，push 走本机代理 127.0.0.1:7890；CI 状态可用 `git credential fill` 的 token 查认证 API（匿名限流 60 次/时）。
 - **trunk 的 wasm-opt 下载**：`trunk build --release` 强制跑 wasm-opt，但只从 GitHub release 下载 binaryen（本机直连/代理均超时）。绕法：npmmirror 装 npm `binaryen`（Node 版 wasm-opt 132）到 `tools/.cache/npm-bin/`，用 `tools/wasm-opt-shim.rs`（已入库）编译 shim 转发参数到 Node 脚本，放进 trunk 工具缓存 `%LOCALAPPDATA%/trunkrs/trunk/cache/wasm-opt-<版本>/bin/wasm-opt.exe` 命中。**trunk 升级后需重放**：trunk 按内部版本号找缓存目录（0.22.2 是 `version_131`），版本变了目录名就变，shim 会静默失效、trunk 重新尝试下载——届时用 `strings trunk.exe | grep -oE "version_[0-9]+"` 查新版本号，重编 shim 放进新目录（脚本头有完整安装步骤）。`tools/.cache/` 为本地缓存（源字体 / npm 包 / 编译产物），已 gitignore。`index.html` 的 `data-wasm-opt` 属性：`"0"` = 跳过优化（测未优化上限用），`"z"` = -Oz（生产档）。
 
+- **headless 复现 no-webgpu 不可靠**：新版 Edge 用 `--disable-features=WebGPU` / `--disable-blink-features=WebGPU` 都消灭不了 `navigator.gpu`（API、adapter、device 全通，wasm 照进；headless 黑屏只是无渲染输出）。真机复现 no-webgpu 用 `?fauxno=1` 自检入口；adapter-failed 则 `--disable-gpu` 真机稳定复现（`navigator.gpu` 在、`requestAdapter()` 返回 null）。
+
 ## 下一步（按 roadmap 顺序）
 
-1. A0 收尾归档后进入 A1（wasm 运行时主线：egui WebRunner 接入、帧循环与输入、时间轴 `t=` 深链——依赖 A0.4 的 `days` 注入）
-2. A1 后评估 A2（导出/截图，基于 A0.8 的 `render_readback_async`）与 A3（发布流水线：trunk 产物挂 GitHub Pages/Release）
+1. A1.2 纹理上限自适应（`quality.rs` 产出独立 `dpr_cap`，默认不设上限，仅 `limits.max_texture_dimension_2d` 撑不住时 2 → 1.5 → 1 收紧；与 `Tier` 解耦，口径见 roadmap 第 8 节）
+2. A1.3 首屏分阶段 loading（wasm / 数据解压 / 首帧，失败可重试）
+3. A1.4 静态托管上线（Cloudflare Pages / GitHub Pages + 自定义域 + 缓存头 + 一键回滚；需账号配合）

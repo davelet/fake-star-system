@@ -5,10 +5,13 @@
 target = "index.html"
 dist = "dist"
 
-# A0.7：WebGPU 前置检测——无 WebGPU 时不进 wasm，只显示静态说明页。
+# A0.7 / A1.1：WebGPU 前置检测与初始化三态——no-webgpu / adapter-failed 都不进 wasm，
+# 只显示 index.html 里的对应说明页（ok 态才动态 import）。
 # 默认注入的 loader 无条件 import JS + wasm；这里换成条件加载：
-# 仅 navigator.gpu 存在时才动态 import。preload 同样置空，避免无谓预取。
+# 同步脚本已拦下 no-webgpu（及 ?fauxno / ?fauxadapter 自检态）时 fallback 已可见，
+# 此处只补 adapter 探测：navigator.gpu 存在但 requestAdapter() 失败 → adapter-failed。
+# preload 同样置空，避免无谓预取。
 # 模板占位符只有 {base} / {js} / {wasm}（trunk 自动填充），其余大括号是字面量。
-pattern_script = "<script type=\"module\">if (navigator.gpu) { const m = await import('{base}{js}'); const wasm = await m.default({ module_or_path: '{base}{wasm}' }); window.wasmBindings = m; dispatchEvent(new CustomEvent(\"TrunkApplicationStarted\", { detail: wasm })); } else { document.getElementById(\"fallback\").hidden = false; document.getElementById(\"fake_star_system_canvas\").style.display = \"none\"; }</script>"
+pattern_script = "<script type=\"module\">if (document.getElementById(\"fallback\").hidden) { let ok = false; try { const a = await navigator.gpu.requestAdapter(); if (a) { const d = await a.requestDevice(); ok = !!d; if (d) d.destroy(); } } catch (e) {} if (ok) { const m = await import('{base}{js}'); const wasm = await m.default({ module_or_path: '{base}{wasm}' }); window.wasmBindings = m; dispatchEvent(new CustomEvent(\"TrunkApplicationStarted\", { detail: wasm })); } else { window.fssFallback(\"adapter-failed\"); } }</script>"
 pattern_preload = ""
 

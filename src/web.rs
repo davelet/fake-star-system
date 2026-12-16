@@ -1,7 +1,11 @@
-//! 浏览器入口（roadmap A0.1 / A0.3 / A0.6）：trunk 产物实例化即启动。
+//! 浏览器入口（roadmap A0.1 / A0.3 / A0.6 / A1.1）：trunk 产物实例化即启动。
 //!
 //! 只做平台粘合——canvas 获取、崩溃页、WebRunner 启动；
 //! 业务层全部走 [`crate::new_app`]，与桌面入口共用。
+//!
+//! 初始化三态（A1.1）：`ok` / `no-webgpu` / `adapter-failed` 在进 wasm 之前
+//! 由 `index.html` 同步脚本 + Trunk 注入的 module loader 分流（本文件只在
+//! `ok` 态被执行）；崩溃页是运行后的第四种展示路径，两者互不覆盖时机。
 //!
 //! 崩溃分叉（A0.6）：wasm 侧 panic → 控制台（`console_error_panic_hook`）
 //! + 页面可读错误页（不再白屏）；桌面侧仍由 `main.rs` 写 `crash.log`。
