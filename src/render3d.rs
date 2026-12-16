@@ -110,8 +110,9 @@ struct Uniforms {
     screen: [f32; 4],
 }
 
-/// 小行星带一粒在屏幕上的直径（px）。真实角径远小于 1 px，所以固定画成小点。
-const BELT_POINT_PX: f32 = 1.8;
+/// 小行星带一粒在**屏幕**上的直径（px）。真实角径远小于 1 px，所以固定画成小点。
+/// uniform 里要乘 `SceneData::px_scale` 折算到离屏 target 的像素单位。
+pub const BELT_POINT_PX: f32 = 1.8;
 
 /// 一帧的全部绘制输入。
 pub struct SceneData {
@@ -139,6 +140,10 @@ pub struct SceneData {
     pub belt: Vec<BeltVertex>,
     pub width_px: u32,
     pub height_px: u32,
+    /// 离屏 target 相对屏幕的物理像素倍率（= 画质档的 `render_scale`）。
+    /// 着色器按离屏像素算点径，而 blit 会把 target 放大 `1/px_scale` 倍到屏幕；
+    /// 因此点径要乘 `px_scale`，三档在屏幕上才是同一个像素尺寸。
+    pub px_scale: f32,
     /// 背景清屏色
     pub clear: [f32; 4],
 }
@@ -160,6 +165,7 @@ impl SceneData {
             belt: Vec::new(),
             width_px: width_px.max(1),
             height_px: height_px.max(1),
+            px_scale: 1.0,
             clear: [0.02, 0.025, 0.045, 1.0],
         }
     }
@@ -1993,7 +1999,9 @@ impl GpuState {
             screen: [
                 scene.width_px as f32,
                 scene.height_px as f32,
-                BELT_POINT_PX,
+                // 离屏 target 会被 blit 放大 1/px_scale 倍，先按倍率缩小点径，
+                // 屏幕上的点才始终是 BELT_POINT_PX，而不是低档下放大成 2.8 px。
+                BELT_POINT_PX * scene.px_scale,
                 0.0,
             ],
         };

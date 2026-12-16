@@ -9,6 +9,7 @@ use crate::app::SolarApp;
 use crate::camera::{self, Camera};
 use crate::draw::{self, Scene};
 use crate::linalg::Vec3;
+use crate::quality::{self, Governor, Hardware, Mode, Tier};
 use crate::render3d;
 use crate::world::{World, fmt_dist, fmt_light, group_thousands, nice_step};
 
@@ -4387,4 +4388,226 @@ fn gpu_asteroid_belt_renders_points() {
         .join("belt_preview.png");
     write_png(&path, 512, 512, &sheet).expect("写预览图");
     eprintln!("小行星带预览图：{}", path.display());
+}
+
+/* ==================== 画质档位（硬件探测 / 自适应 / 手动覆盖） ==================== */
+
+fn hw(parallelism: usize, pixels: u64, software_gpu: bool, discrete_gpu: bool) -> Hardware {
+    Hardware {
+        parallelism,
+        pixels,
+        software_gpu,
+        discrete_gpu,
+    }
+}
+
+#[test]
+fn quality_detect_tier_from_hardware() {
+    assert_eq!(
+        quality::detect_tier(&hw(8, 2_073_600, true, false)),
+        Tier::Low,
+        "软件渲染一律最低档"
+    );
+    assert_eq!(
+        quality::detect_tier(&hw(4, 8_294_400, false, false)),
+        Tier::Low,
+        "4 核集显带 4K 应降到底"
+    );
+    assert_eq!(
+        quality::detect_tier(&hw(4, 2_073_600, false, false)),
+        Tier::Medium,
+        "4 核集显 1080p 走均衡"
+    );
+    assert_eq!(
+        quality::detect_tier(&hw(8, 2_073_600, false, true)),
+        Tier::High,
+        "8 核独显 1080p 走精细"
+    );
+    assert_eq!(
+        quality::detect_tier(&hw(16, 3_686_400, false, true)),
+        Tier::High
+    );
+    assert!(
+        quality::detect_tier(&hw(2, 8_294_400, false, false))
+            <= quality::detect_tier(&hw(16, 2_073_600, false, true)),
+        "档位须随配置单调"
+    );
+}
+
+#[test]
+fn quality_params_degrade_monotonically() {
+    for (low, high) in [(Tier::Low, Tier::Medium), (Tier::Medium, Tier::High)] {
+        let a = quality::params(low);
+        let b = quality::params(high);
+        assert!(a.sky_stride >= b.sky_stride);
+        assert!(a.belt_stride >= b.belt_stride);
+        assert!(a.orbit_step_px >= b.orbit_step_px);
+        assert!(a.orbit_max_segs <= b.orbit_max_segs);
+        assert!(a.render_scale <= b.render_scale);
+    }
+    assert_eq!(quality::params(Tier::Low), quality::LOW);
+    assert_eq!(quality::params(Tier::Medium), quality::MEDIUM);
+    assert_eq!(quality::params(Tier::High), quality::HIGH);
+    // 精细档必须等于改动前的全量行为，否则无头回归测试的基线就变了
+    assert_eq!(quality::HIGH.sky_stride, 1);
+    assert_eq!(quality::HIGH.belt_stride, 1);
+    assert_eq!(quality::HIGH.orbit_step_px, 3.0);
+    assert_eq!(quality::HIGH.orbit_max_segs, 360);
+    assert_eq!(quality::HIGH.render_scale, 1.0);
+    assert_eq!(quality::settings(), quality::HIGH, "无头默认走精细档");
+}
+
+#[test]
+fn quality_governor_pixel_fix_and_manual_lock() {
+    let mut g = Governor::new(hw(4, 0, false, false));
+    assert_eq!(g.mode(), Mode::Auto);
+    // 创建时还不知道窗口尺寸，首帧补上 4K 像素后重定档
+    g.set_pixels(8_294_400);
+    assert_eq!(g.base(), Tier::Low);
+    assert_eq!(g.tier(), Tier::Low);
+    assert_eq!(g.hardware().pixels, 8_294_400);
+
+    g.set_mode(Mode::High);
+    assert_eq!(g.tier(), Tier::High);
+    for _ in 0..80 {
+        assert!(g.observe(0.05).is_none(), "手动档不该被自适应改动");
+    }
+    assert_eq!(g.tier(), Tier::High, "手动锁档要稳");
+
+    g.set_mode(Mode::Auto);
+    assert_eq!(g.tier(), g.base(), "切回自动要回到硬件基准");
+}
+
+#[test]
+fn quality_governor_adapts_to_frame_time() {
+    let mut g = Governor::new(hw(16, 2_073_600, false, true));
+    assert_eq!(g.base(), Tier::High);
+
+    // 连续 45ms 慢帧：满一个 30 帧窗口后再累积 8 帧才降，避免单帧抖动
+    let down = (0..60).find_map(|_| g.observe(0.045));
+    assert_eq!(down, Some(Tier::Medium), "持续慢帧应自动降档");
+
+    // 空闲间隔（egui 不重绘时的长 dt）不算慢帧
+    assert!(g.observe(0.5).is_none());
+    assert!(g.observe(0.0).is_none());
+    assert_eq!(g.tier(), Tier::Medium);
+
+    // 回升比降档慢得多，且不超过硬件基准
+    let up = (0..400).find_map(|_| g.observe(0.010));
+    assert_eq!(up, Some(Tier::High));
+    for _ in 0..200 {
+        assert!(g.observe(0.010).is_none(), "到基准后不再试探更高档");
+    }
+    assert_eq!(g.tier(), Tier::High);
+}
+
+/// 30 Hz 上限设备稳定跑 33.3 ms 是 vsync 而不是卡顿，不该被一路降到流畅。
+#[test]
+fn quality_governor_ignores_30hz_vsync() {
+    let mut g = Governor::new(hw(16, 2_073_600, false, true));
+    assert_eq!(g.base(), Tier::High);
+    for _ in 0..400 {
+        assert!(g.observe(1.0 / 30.0).is_none(), "30 Hz 稳定帧不是慢帧");
+    }
+    assert_eq!(g.tier(), Tier::High, "锁 30 fps 不该触发降档");
+
+    // 但真的慢到 25 fps 以下仍要降档，阈值不能放宽成「什么都不做」
+    let down = (0..60).find_map(|_| g.observe(0.050));
+    assert_eq!(down, Some(Tier::Medium), "50 ms 仍应降档");
+}
+
+/* ---- 画质档：渲染层抽稀的行为回归（不碰全局 TIER，可并行） ---- */
+
+/// 装饰星、belt、轨道折线按档位步长抽稀，但目录 / 搜索 / 计数每档完全一致。
+#[test]
+fn quality_build_scene_thins_only_draw_data() {
+    use crate::typeahead::Catalog;
+
+    let world = World::new();
+    let r = rect();
+    let cam = Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), 52.0);
+    let scene = Scene::default();
+    let low = draw::build_scene_with(quality::LOW, &cam, &scene, &world, r, 1.0);
+    let high = draw::build_scene_with(quality::HIGH, &cam, &scene, &world, r, 1.0);
+
+    // 天体球两档相同，spheres 的差值就是被抽掉的天球装饰星（step_by(sky_stride)）
+    let sky = crate::sky::SKY.stars.len();
+    let stepped = |s: usize| sky.div_ceil(s);
+    assert_eq!(
+        high.spheres.len() - low.spheres.len(),
+        stepped(quality::HIGH.sky_stride) - stepped(quality::LOW.sky_stride),
+        "装饰星要按 sky_stride 抽稀"
+    );
+
+    // belt 档位步长乘在「按视尺度算出的 step」上
+    assert!(high.belt.len() > low.belt.len(), "该视角小行星带应可见");
+    let ratio = high.belt.len() as f64 / low.belt.len() as f64;
+    let want = quality::LOW.belt_stride as f64 / quality::HIGH.belt_stride as f64;
+    assert!(
+        (ratio - want).abs() < 0.1,
+        "belt 抽稀比例 {ratio} 应≈{want}"
+    );
+
+    // 轨道折线：行星 / 探测器 / 卫星 / 系外行星四路都吃档位参数
+    assert!(high.lines.len() > low.lines.len(), "轨道段数应随档位下降");
+
+    // 离屏 target 变小，但 blit 放大后屏幕上的小行星点径三档一致
+    assert_eq!(low.px_scale, quality::LOW.render_scale);
+    assert_eq!(high.px_scale, quality::HIGH.render_scale);
+    let screen_point_px = |sd: &render3d::SceneData| {
+        render3d::BELT_POINT_PX * sd.px_scale * (r.width() / sd.width_px as f32)
+    };
+    assert!((screen_point_px(&low) - screen_point_px(&high)).abs() < 0.01);
+    assert!((screen_point_px(&high) - render3d::BELT_POINT_PX).abs() < 0.01);
+
+    // README 的核心承诺：搜索 / 列表 / 计数与档位无关
+    let snapshot = |p: quality::Params| {
+        let _ = draw::build_scene_with(p, &cam, &scene, &world, r, 1.0);
+        let w = World::new();
+        let cat = Catalog::build(&w);
+        let hits = ["tai", "yinhe", "m", "q"].map(|q| {
+            cat.search(q)
+                .iter()
+                .map(|h| (h.idx, h.field, h.display.clone(), h.spans.clone()))
+                .collect::<Vec<_>>()
+        });
+        (
+            w.bodies.len(),
+            w.moons.len(),
+            w.exoplanets.len(),
+            w.stars.len(),
+            hits,
+        )
+    };
+    assert_eq!(snapshot(quality::LOW), snapshot(quality::HIGH));
+    assert_eq!(snapshot(quality::LOW), snapshot(quality::MEDIUM));
+    assert_eq!(quality::settings(), quality::HIGH, "测试不该改全局档位");
+}
+
+/// 木星近景的折线大头是卫星轨道，档位在这里必须真的起作用。
+#[test]
+fn quality_moon_orbits_respect_tier() {
+    let world = World::new();
+    let r = rect();
+    let jupiter = world.body("jupiter");
+    let cam = Camera::from_pose(jupiter.pos(), 2.30, 45.0_f64.to_radians(), 0.01);
+    let scene = Scene {
+        show_sky: false,
+        show_membrane: false,
+        show_moons: true,
+        show_orbits: true,
+        ..Scene::default()
+    };
+    let low = draw::build_scene_with(quality::LOW, &cam, &scene, &world, r, 1.0);
+    let high = draw::build_scene_with(quality::HIGH, &cam, &scene, &world, r, 1.0);
+    assert!(
+        high.lines.len() > low.lines.len(),
+        "卫星轨道段数应随档位下降"
+    );
+    assert!(
+        high.lines.len() >= low.lines.len() * 2,
+        "卫星轨道是近景折线大头，应有明显抽稀：High {} / Low {}",
+        high.lines.len(),
+        low.lines.len()
+    );
 }

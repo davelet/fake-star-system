@@ -148,6 +148,12 @@ All switches live in the lower-left panel.
 - **Galaxies**: the eight extragalactic members of the Local Group are drawn as disks lying in their real planes, not as balls. Position angle, apparent axis ratio and which side is nearer come from the catalogue, so Andromeda shows its 3 : 1 ellipse with the near side tilted towards the viewer. Spiral arms, dust lanes, the bulge and HII regions are computed per pixel, so they resolve as you approach and compress to a small glowing spot with a core when far away. Below half a pixel a galaxy becomes a labelled dot again. The Milky Way itself only appears once the camera is outside its disk.
 - **True size**: bodies are drawn at their real radii. When they fall below a pixel, markers use a logarithmic size mapping from 1.0 to 3.3 px; Earth, for example, is about 2.2 px with a faint halo.
 
+### Adaptive quality
+
+The lower-left panel has a **画质** row: **自动 / 流畅 / 均衡 / 精细**, with auto as the default. Auto reads the GPU adapter reported by wgpu (software, integrated or discrete), `available_parallelism()` and the physical pixel count of the fullscreen canvas to pick a starting tier; the pixel count is refined on the first frame once the window size is known. It then watches a 30-frame sliding window of frame times: sustained averages above 40 ms (25 fps) step the tier down, sustained averages below 20 ms step it back up, never above the tier the hardware probe chose. The 40 ms floor sits above the 33.3 ms frame time of a 30 Hz-capped display, so Battery Boost, 30 Hz external monitors, remote desktops and Windows power-saving modes stay on their hardware tier instead of being mistaken for a stall. Long gaps are ignored, since egui only repaints while something is moving. Hovering **自动** shows the detected core count, megapixels and baseline tier.
+
+The tier only changes how much is **drawn each frame**: the stride over the 4,610 decorative sky stars and the 40,000 asteroid-belt points, the sampling density of every orbit polyline (planets, probes, moons and exoplanets), and the resolution of the offscreen 3D target (65% / 85% / 100%, scaled back up by a linear filter). Belt points are sized in offscreen pixels (`BELT_POINT_PX * px_scale`), so they stay 1.8 px on screen in every tier despite the lower target resolution. `World` and the search catalogue stay complete, so search results, the body list, jump framing and the catalogue counts are identical in every tier — `build_scene_with(Params, …)` lets the headless tests compare tiers without touching the global atomic. **精细** uses the original, unthinned values, so a fast machine sees exactly the same image as before.
+
 ---
 
 ## The scale ladder
@@ -184,6 +190,7 @@ When any probe is close enough that its long edge exceeds 16 px, its triangular 
 | `build.rs` | Gzip-compresses and embeds the JSON at build time, validating its syntax |
 | `src/world.rs` | Runtime decompression, RA/Dec to ecliptic conversion, Kepler solver, distance and light-time formatting |
 | `src/typeahead.rs` | Search catalogue, tiered matching (English / pinyin / initials / Chinese name), session state and the HUD |
+| `src/quality.rs` | Hardware probe, quality tiers, frame-time governor and the render-side thinning parameters |
 | `src/linalg.rs` | f64 vectors and matrices, `look_at` and perspective projection |
 | `src/camera.rs` | Orbit camera, cursor-anchored zoom, smooth flights, timed camera moves and light-ring fitting |
 | `src/render3d.rs` | wgpu offscreen pipeline for spheres, lines, the ecliptic membrane, the light disk and transparent galaxy disks |
@@ -196,6 +203,7 @@ A few implementation choices are worth calling out:
 
 - **Data first.** Editing `data/world.json` and rebuilding is all that is needed to change the catalogue. The JSON (about 175 KB with the exoplanet tables, which `tools/gen-exo-data.mjs` refreshes from the NASA Exoplanet Archive) gzip-compresses to about 31 KB inside the executable.
 - **Search keys are data.** Every catalogue entry carries `en` (English name) and `py` (pinyin syllables, space separated). Pinyin initials are derived from the syllables at startup, so there is no separate initials field and no pinyin crate. An entry missing these fields still appears in the body list but cannot be found by typing.
+- **Quality is a render budget, not a data filter.** Startup is cheap (about 31 KB of gzip, parsed once); the cost is rebuilding and uploading the scene every frame. `src/quality.rs` therefore thins only the per-frame draw data, leaving the catalogue and all search / list / jump behaviour untouched.
 - **Procedural surfaces.** No textures are shipped. Earth's continents and ice, the mottling and polar caps of rocky worlds, and the zonal bands of gas giants are computed in `SPHERE_WGSL` from object-space coordinates.
 - **Procedural galaxies.** Each galaxy is a single quad lying in its disk plane; `GALAXY_WGSL` shades it from disk coordinates, so arms, dust lanes and the bulge keep the correct perspective at any tilt. The orientation is derived in `src/world.rs` from `pa_deg` (position angle), the apparent axis ratio (which gives the inclination of a thin disk) and `near_sign` (which half is closer to us). `shape` selects one of four looks: `spiral`, `magellanic`, `elliptical` or `dwarf`. The `milky_way` entry instead takes the Galactic pole (`pole_ra_h` / `pole_dec_deg`) and a physical `radius_ly`.
 - **Two membrane pipelines.** The ecliptic membrane and the golden light disk use separate wgpu pipelines. Turning off the ecliptic membrane or entering a close-up does not affect the light demo.
@@ -211,7 +219,7 @@ cargo clippy --all-targets
 cargo test
 ```
 
-All three pass on the current tree (107 tests). Note that local clippy version matters: a lint added in Rust 1.100 flagged an older `chunks_exact_mut` call that Rust 1.97 accepted, so it is worth checking with a toolchain close to CI before tagging.
+All three pass on the current tree (154 tests). Note that local clippy version matters: a lint added in Rust 1.100 flagged an older `chunks_exact_mut` call that Rust 1.97 accepted, so it is worth checking with a toolchain close to CI before tagging.
 
 GitHub Actions (`.github/workflows/ci.yml`) runs **only on `v*` tags** and on manual dispatch; ordinary branch pushes and pull requests do not trigger builds. A tagged run performs the quality gate, builds release binaries for Windows x64, Linux x64 and macOS ARM64, uploads them as artifacts, then creates a GitHub Release and attaches all three binaries. A release is therefore produced by:
 

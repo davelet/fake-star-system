@@ -760,16 +760,42 @@ pub fn build_scene(
     rect: Rect,
     pixels_per_point: f32,
 ) -> SceneData {
+    build_scene_with(
+        crate::quality::settings(),
+        camera,
+        scene,
+        world,
+        rect,
+        pixels_per_point,
+    )
+}
+
+/// 同上，但显式指定档位参数：无头测试可以并行比较不同档，不必切全局 `TIER`。
+/// 画质档位只裁「每帧重新组装」的绘制量，`World` / `Catalog` 仍是完整目录；
+/// High 档所有参数都等于改动前的取值，无头测试因此保持原行为。
+pub fn build_scene_with(
+    q: crate::quality::Params,
+    camera: &Camera,
+    scene: &Scene,
+    world: &World,
+    rect: Rect,
+    pixels_per_point: f32,
+) -> SceneData {
     let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
         pixels_per_point
     } else {
         1.0
     };
-    let w_px = (rect.width() as f64 * ppp as f64).round().max(1.0) as u32;
-    let h_px = (rect.height() as f64 * ppp as f64).round().max(1.0) as u32;
+    let w_px = (rect.width() as f64 * ppp as f64 * f64::from(q.render_scale))
+        .round()
+        .max(1.0) as u32;
+    let h_px = (rect.height() as f64 * ppp as f64 * f64::from(q.render_scale))
+        .round()
+        .max(1.0) as u32;
     let aspect = rect.width() as f64 / rect.height().max(1.0) as f64;
     let view_proj = camera.view_proj_local(aspect);
     let mut sd = SceneData::new(view_proj, camera.eye(), w_px, h_px);
+    sd.px_scale = q.render_scale;
     sd.ambient = 0.12;
     // 兜底方向；实际着色由 shader 按天体位置指向太阳计算
     sd.light_dir = Vec3::new(1.0, 0.0, 0.0);
@@ -787,7 +813,7 @@ pub fn build_scene(
     if scene.show_sky {
         let spread = crate::sky::sky_spread(equivalent_scale(camera, rect));
         let sky_dist = camera.dist * 1e5;
-        for s in &crate::sky::SKY.stars {
+        for s in crate::sky::SKY.stars.iter().step_by(q.sky_stride) {
             let dir = Vec3::new(
                 f64::from(s.dir[0]),
                 f64::from(s.dir[1]),
@@ -849,14 +875,18 @@ pub fn build_scene(
         let belt_px = 2.6 / au_px;
         if belt_px >= 6.0 {
             // 远视角抽稀：四万个 1.8 px 的圆点会糊成一片白斑
-            let step = if belt_px < 25.0 {
+            let step: usize = if belt_px < 25.0 {
                 8
             } else if belt_px < 70.0 {
                 3
             } else {
                 1
             };
-            for p in world.belt.iter().step_by(step) {
+            for p in world
+                .belt
+                .iter()
+                .step_by(step.saturating_mul(q.belt_stride))
+            {
                 // 太阳辐照 ∝ 1/a²，取平方根压平动态范围：外侧颗粒略暗
                 let flux = (2.75 / p.a_au.max(0.1)).sqrt().clamp(0.75, 1.3);
                 // 距离衰减：点画成固定像素大小，不衰减的话贴着行星看时四万个点会糊满天
@@ -871,6 +901,9 @@ pub fn build_scene(
     //
     // 每颗天体都沿自己的开普勒椭圆走：行星、矮行星用日心要素，卫星用母心要素。
     // 用真实椭圆而不是平均日距正圆，星球才会正好压在自己的线上。
+    // 行星/探测器轨道原本的上限是卫星/系外行星的 2 倍（720 vs 360），保持这个
+    // 比例就能让四路采样统一吃档位参数，且 High 档仍等于改动前的取值。
+    let major_max_segs = q.orbit_max_segs * 2;
     if scene.show_orbits {
         for b in &world.bodies {
             if b.id == "sun" {
@@ -881,7 +914,7 @@ pub fn build_scene(
             if !(ORBIT_DRAW_MIN_PX..=ORBIT_DRAW_MAX_PX).contains(&r_px) {
                 continue;
             }
-            let pts = orbit_points(b, camera, rect);
+            let pts = orbit_points_step(b, camera, rect, q.orbit_step_px, major_max_segs);
             sd.push_polyline(&pts, b.rgb, ORBIT_ALPHA);
         }
         // 绕日探测器（帕克）的椭圆轨道；星际飞离的探测器没有 elem，跳过。
@@ -895,7 +928,8 @@ pub fn build_scene(
             if !(ORBIT_DRAW_MIN_PX..=ORBIT_DRAW_MAX_PX).contains(&r_px) {
                 continue;
             }
-            let pts = probe_orbit_points(pr, camera, rect, days);
+            let pts =
+                probe_orbit_points_step(pr, camera, rect, days, q.orbit_step_px, major_max_segs);
             sd.push_polyline(&pts, pr.rgb, PROBE_ORBIT_ALPHA);
         }
     }
@@ -918,7 +952,15 @@ pub fn build_scene(
             if scene.show_orbits {
                 let r_px = orbit_px_radius(m.a, camera, rect);
                 if (ORBIT_DRAW_MIN_PX..=ORBIT_DRAW_MAX_PX).contains(&r_px) {
-                    let pts = moon_orbit_points(m, parent.pos(), camera, rect);
+                    let pts = moon_orbit_points_step(
+                        m.a,
+                        m.elem,
+                        parent.pos(),
+                        camera,
+                        rect,
+                        q.orbit_step_px,
+                        q.orbit_max_segs,
+                    );
                     sd.push_polyline(&pts, m.rgb, MOON_ORBIT_ALPHA);
                 }
             }
@@ -944,8 +986,15 @@ pub fn build_scene(
             if scene.show_orbits {
                 let r_px = orbit_px_radius(p.a, camera, rect);
                 if (ORBIT_DRAW_MIN_PX..=ORBIT_DRAW_MAX_PX).contains(&r_px) {
-                    let pts =
-                        moon_orbit_points_step(p.a, p.elem, p.parent_pos, camera, rect, 3.0, 360);
+                    let pts = moon_orbit_points_step(
+                        p.a,
+                        p.elem,
+                        p.parent_pos,
+                        camera,
+                        rect,
+                        q.orbit_step_px,
+                        q.orbit_max_segs,
+                    );
                     sd.push_polyline(&pts, p.rgb, EXO_ORBIT_ALPHA);
                 }
             }
@@ -1049,19 +1098,14 @@ fn orbit_px_radius(r_au: f64, camera: &Camera, rect: Rect) -> f64 {
     r_au / camera.au_per_px(&rect)
 }
 
-/// 天体轨道折线（世界坐标，日心黄道系）。
+/// 天体轨道折线（世界坐标，日心黄道系），可指定采样步长上限（px）与段数上限。
 ///
 /// 关键点：用**天体自己的六根数**采样，而不是平均日距画正圆。
 /// 正圆和真实位置最多差 `ecc·a`（火星 ≈0.14 AU、水星 ≈0.06 AU），
 /// 屏幕上就是几十像素的空档——"轨道和星星连不上"就是它。
-fn orbit_points(b: &crate::world::Body, camera: &Camera, rect: Rect) -> Vec<Vec3> {
-    orbit_points_step(b, camera, rect, 3.0, 720)
-}
-
-/// 同 [`orbit_points`]，可指定采样步长上限（px）与段数上限。
 ///
-/// 悬停拾取要更密：巨圆的相邻采样点若隔着几百像素，夹住光标的那一段会落在
-/// 视口外被丢掉，表现就是"画得出来、悬停不亮"。
+/// 悬停拾取也走这里并传更密的参数：巨圆的相邻采样点若隔着几百像素，
+/// 夹住光标的那一段会落在视口外被丢掉，表现就是"画得出来、悬停不亮"。
 fn orbit_points_step(
     b: &crate::world::Body,
     camera: &Camera,
@@ -1087,15 +1131,6 @@ fn orbit_points_step(
 ///
 /// 与行星轨道同源：用探测器自己的六根数采样，探测器才会正好压在线上。
 /// `days` 只决定采样的起始相位（第一段落在探测器当前位置），椭圆本身与时刻无关。
-fn probe_orbit_points(
-    pr: &crate::world::Probe,
-    camera: &Camera,
-    rect: Rect,
-    days: f64,
-) -> Vec<Vec3> {
-    probe_orbit_points_step(pr, camera, rect, days, 3.0, 720)
-}
-
 fn probe_orbit_points_step(
     pr: &crate::world::Probe,
     camera: &Camera,
@@ -1112,17 +1147,8 @@ fn probe_orbit_points_step(
     e.sample_orbit(segs, days)
 }
 
-/// 卫星轨道折线：母心要素采样后平移到母星当前位置。
-fn moon_orbit_points(
-    m: &crate::world::Moon,
-    parent: Vec3,
-    camera: &Camera,
-    rect: Rect,
-) -> Vec<Vec3> {
-    moon_orbit_points_step(m.a, m.elem, parent, camera, rect, 3.0, 360)
-}
-
-/// 绕母心的轨道折线（卫星与系外行星共用）：`a` 为半长轴（AU），`elem` 为局部轨道要素。
+/// 绕母心的轨道折线（卫星与系外行星共用）：母心要素采样后平移到母星当前位置。
+/// `a` 为半长轴（AU），`elem` 为局部轨道要素。
 fn moon_orbit_points_step(
     a: f64,
     elem: Option<crate::world::Elements>,

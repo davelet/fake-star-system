@@ -11,6 +11,7 @@ mod app;
 mod camera;
 mod draw;
 mod linalg;
+mod quality;
 mod render3d;
 mod sky;
 mod typeahead;

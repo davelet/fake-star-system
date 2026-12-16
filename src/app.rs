@@ -12,6 +12,7 @@ use eframe::egui::{self, Color32, Id, Pos2, Rect, Sense};
 use crate::camera::Camera;
 use crate::draw::{self, Scene};
 use crate::linalg::Vec3;
+use crate::quality::{self, Governor, Hardware, Mode};
 use crate::typeahead::{self, Catalog, Jump, TypeSearch};
 use crate::world::{C_AU_PER_S, LY_AU, World, fmt_dist, fmt_light, group_thousands};
 
@@ -117,6 +118,8 @@ pub struct SolarApp {
     clock: f64,
     /// 自测模式：环境变量 `FAKE_SELFTEST=<preset>` 时，按帧序自动点击预设并退出。
     selftest: Option<(String, u32)>,
+    /// 画质档位状态机（硬件探测 + 帧时自适应 + 手动覆盖）
+    governor: Governor,
 }
 
 /// 启动位姿：八大行星全景，观察角沿用默认（斜 45° 俯视）。
@@ -131,12 +134,45 @@ fn intro_start_camera() -> Camera {
     )
 }
 
+/// 从 `CreationContext` 读出能决定档位的机器指标。
+///
+/// `wgpu_render_state` 里的 adapter 信息比「猜内存/看 CPU 型号」可靠得多：
+/// `DeviceType::Cpu` 直接说明这一路是软件渲染，`DiscreteGpu` 则给出独显加分。
+/// 屏幕像素数在创建时可能还是 0，首帧由 [`Governor::set_pixels`] 补齐。
+fn hardware_from_cc(cc: &eframe::CreationContext<'_>) -> Hardware {
+    let parallelism = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
+    let (software_gpu, discrete_gpu) = cc
+        .wgpu_render_state
+        .as_ref()
+        .map(|rs| {
+            let info = rs.adapter.get_info();
+            (
+                info.device_type == egui_wgpu::wgpu::DeviceType::Cpu,
+                info.device_type == egui_wgpu::wgpu::DeviceType::DiscreteGpu,
+            )
+        })
+        // 拿不到 wgpu 状态说明没有可用的 GPU 渲染链，按最保守的档兜底
+        .unwrap_or((true, false));
+    Hardware {
+        parallelism,
+        // 创建时窗口尺寸还不可靠，首帧由 Governor::set_pixels 补上
+        pixels: 0,
+        software_gpu,
+        discrete_gpu,
+    }
+}
+
 impl SolarApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         // 注入 wgpu 常驻资源（管线 / 球体网格 / 离屏目标）
         crate::render3d::install_gpu_state(cc);
-        Self::new_headless()
+        let mut app = Self::new_headless();
+        app.governor = Governor::new(hardware_from_cc(cc));
+        quality::set_tier(app.governor.tier());
+        app
     }
 
     /// 不依赖 `eframe::CreationContext` 的构造器，供无头单元测试使用。
@@ -160,6 +196,7 @@ impl SolarApp {
             suppress_click: false,
             clock: 0.0,
             selftest: None,
+            governor: Governor::headless(),
         }
     }
 
@@ -619,6 +656,17 @@ impl SolarApp {
     pub fn tick(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
 
+        // 画质档位：首帧补真实像素数 → 帧时自适应 → 推给渲染层。
+        // 数据与搜索目录始终全量，只有每帧组装的绘制量随档位变化。
+        let ppp = ui.ctx().pixels_per_point();
+        let pixels =
+            (f64::from(rect.width()) * f64::from(ppp) * f64::from(rect.height()) * f64::from(ppp))
+                .max(0.0) as u64;
+        self.governor.set_pixels(pixels);
+        let frame_dt = ui.input(|i| i.unstable_dt);
+        self.governor.observe(frame_dt);
+        quality::set_tier(self.governor.tier());
+
         // ---------- 纯净地图模式（Tab）----------
         // 单键切换、不认长按连发；进纯净模式时收掉正在进行的搜索，
         // 免得 HUD 被藏起来后搜索还在后台吃按键。
@@ -914,6 +962,7 @@ impl SolarApp {
             search,
             suppress_click: _,
             clock,
+            governor,
             selftest: _,
         } = self;
 
@@ -1107,6 +1156,38 @@ impl SolarApp {
                             if resp.on_hover_text(tip).clicked() {
                                 scene.label_pri = pri;
                             }
+                        }
+                    });
+                    // ---- 画质：只改每帧绘制量，不改目录数据 ----
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("画质").size(11.0).color(SUB));
+                        for m in Mode::ALL {
+                            let tip = if m == Mode::Auto {
+                                let hw = governor.hardware();
+                                format!(
+                                    "按显卡、CPU 与屏幕像素自动定档，再按实际帧时微调\n当前 {} 核 · {:.1} M 像素 · 基准 {}",
+                                    hw.parallelism,
+                                    hw.pixels as f64 / 1e6,
+                                    governor.base().label()
+                                )
+                            } else {
+                                "锁死这一档，不再自动升降".to_string()
+                            };
+                            let resp = ui.selectable_label(
+                                governor.mode() == m,
+                                egui::RichText::new(m.label()).size(12.0),
+                            );
+                            if resp.on_hover_text(tip).clicked() {
+                                governor.set_mode(m);
+                                quality::set_tier(governor.tier());
+                            }
+                        }
+                        if governor.mode() == Mode::Auto {
+                            ui.label(
+                                egui::RichText::new(format!("当前 {}", governor.tier().label()))
+                                    .size(11.0)
+                                    .color(SUB),
+                            );
                         }
                     });
                     ui.add_space(4.0);
