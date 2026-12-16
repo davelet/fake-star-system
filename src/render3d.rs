@@ -1953,7 +1953,9 @@ impl GpuState {
 
     /// 测试用（同步版）：把一帧场景渲染到离屏目标并回读成 RGBA8（`width_px × height_px`）。
     ///
-    /// 没有可用适配器（无 GPU / 无驱动）时返回 `None`，调用方跳过即可。
+    /// 没有可用适配器（无 GPU / 无驱动）、映射失败或 30 秒内未完成时返回 `None`，
+    /// 调用方跳过即可。轮询驱动回调（绝不 `wait_indefinitely`），避免 GPU 挂起把
+    /// CI 拖到 harness 超时。
     #[cfg(test)]
     pub fn render_readback(
         &mut self,
@@ -1968,11 +1970,22 @@ impl GpuState {
             .map_async(wgpu::MapMode::Read, move |res| {
                 let _ = tx.send(res.is_ok());
             });
-        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
-        if !rx.recv().ok()? {
-            return None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            device.poll(wgpu::PollType::Poll).ok();
+            match rx.try_recv() {
+                Ok(true) => break,
+                Ok(false) => return None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
         }
-        Some(take_mapped_pixels(&readback, pitch, row))
+        take_mapped_pixels(&readback, pitch, row)
     }
 
     /// A0.8 spike：离屏纹理**异步**回读（`copy_texture_to_buffer` + `map_async`），
@@ -1995,7 +2008,7 @@ impl GpuState {
         readback
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |res| {
-                let data = res.ok().map(|_| take_mapped_pixels(&buf, pitch, row));
+                let data = res.ok().and_then(|_| take_mapped_pixels(&buf, pitch, row));
                 on_done(data);
             });
     }
@@ -2178,20 +2191,14 @@ pub fn unit_sphere_radius_px(radius_au: f64, dist_au: f64, height_px: f64) -> f6
 }
 
 /// 映射完成后把回读缓冲收敛成紧密 RGBA8（去掉 256 对齐的行填充）并 unmap。
-fn take_mapped_pixels(readback: &wgpu::Buffer, pitch: usize, row: usize) -> Vec<u8> {
-    let raw = readback.slice(..).get_mapped_range();
-    let guard = match raw {
-        Ok(g) => g,
-        Err(_) => {
-            readback.unmap();
-            return Vec::new();
-        }
-    };
+/// 映射失败返回 `None`（不吞成空图），调用方据此报错或跳过。
+fn take_mapped_pixels(readback: &wgpu::Buffer, pitch: usize, row: usize) -> Option<Vec<u8>> {
+    let guard = readback.slice(..).get_mapped_range().ok()?;
     let data: Vec<u8> = guard
         .chunks_exact(pitch)
         .flat_map(|r| r[..row].iter().copied())
         .collect();
     drop(guard);
     readback.unmap();
-    data
+    Some(data)
 }

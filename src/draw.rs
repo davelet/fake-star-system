@@ -1989,7 +1989,7 @@ fn draw_overlays(
         };
         if r_px >= 6.0 {
             sub.push_str(&format!(
-                " · ⌀ {} km",
+                " · Ø {} km",
                 crate::world::group_thousands((b.rkm * 2.0).round() as u64)
             ));
         }
@@ -2066,7 +2066,7 @@ fn draw_overlays(
                 continue;
             }
             let sub = format!(
-                "⌀ {} km",
+                "Ø {} km",
                 crate::world::group_thousands((m.rkm * 2.0).round() as u64)
             );
             let sub2: &str = &sub;
@@ -2146,7 +2146,7 @@ fn draw_overlays(
                 continue;
             }
             let mut sub = format!(
-                "⌀ {} km",
+                "Ø {} km",
                 crate::world::group_thousands((ep.rkm * 2.0).round() as u64)
             );
             if ep.hz {

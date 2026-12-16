@@ -91,4 +91,39 @@ mod tests {
             }
         }
     }
+
+    /// A0.5 验收补洞：源码里全部非 ASCII 字符（UI 文案、format! 模板、注释中文）都必须
+    /// 在子集里。扫描口径与 `tools/subset-font.py` 一致（src/*.rs + data/world.json），
+    /// 保证「子集与当前源码同步」——源码新增中文后忘重生成子集会在这里挂掉。
+    #[test]
+    fn subset_covers_source_strings() {
+        let face = ttf_parser::Face::parse(CJK_SUBSET, 0).expect("子集字体可解析");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut missing = Vec::new();
+        let mut scan = |path: &std::path::Path| {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|e| panic!("读 {} 失败: {e}", path.display()));
+            for c in text.chars() {
+                if !c.is_ascii() && face.glyph_index(c).is_none() {
+                    missing.push(format!(
+                        "{:?} 缺 U+{:04X} {c:?}",
+                        path.file_name().unwrap_or_default(),
+                        c as u32
+                    ));
+                }
+            }
+        };
+        for entry in std::fs::read_dir(root.join("src")).expect("src 目录可读") {
+            let path = entry.expect("目录项").path();
+            if path.extension().is_some_and(|ext| ext == "rs") {
+                scan(&path);
+            }
+        }
+        scan(&root.join("data").join("world.json"));
+        assert!(
+            missing.is_empty(),
+            "子集字体缺源码字符:\n{}",
+            missing.join("\n")
+        );
+    }
 }

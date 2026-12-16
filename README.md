@@ -219,7 +219,7 @@ cargo clippy --all-targets
 cargo test
 ```
 
-All three pass on the current tree (154 tests). Note that local clippy version matters: a lint added in Rust 1.100 flagged an older `chunks_exact_mut` call that Rust 1.97 accepted, so it is worth checking with a toolchain close to CI before tagging.
+All three pass on the current tree (161 tests). Note that local clippy version matters: a lint added in Rust 1.100 flagged an older `chunks_exact_mut` call that Rust 1.97 accepted, so it is worth checking with a toolchain close to CI before tagging.
 
 GitHub Actions (`.github/workflows/ci.yml`) runs the quality gate (fmt / clippy / test plus a wasm32 `cargo check`) on every branch push and pull request. A `v*` tag additionally builds release binaries for Windows x64, Linux x64 and macOS ARM64, uploads them as artifacts, then creates a GitHub Release and attaches all three binaries. A release is therefore produced by:
 
