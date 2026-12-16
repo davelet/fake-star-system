@@ -14,8 +14,8 @@
 |---|---|---|---|
 | A0.1 | 入口拆分 | ✅ | `src/lib.rs` 承载业务 mod 与 `new_app(cc)`；`main.rs` 只留桌面入口，wasm 目标下空壳 |
 | A0.2 | 双目标 Cargo | ✅ | `crate-type=["cdylib","rlib"]` + wasm32 依赖块；`cargo check --target wasm32-unknown-unknown` 全目标通过 |
-| A0.3 | trunk 骨架 | ⬜ | `index.html` / `Trunk.toml` / `dist/` |
-| A0.4 | 时间参数化（`days` 注入） | ⬜ | A2.1 / A4.1 共用前置，全场最硬一块 |
+| A0.3 | trunk 骨架 | ✅ | `index.html`（全屏 canvas + 无 WebGPU 兜底页）/ `Trunk.toml` / `src/web.rs` wasm 入口；`trunk build` / `trunk serve` 验收通过 |
+| A0.4 | 时间参数化（`days` 注入） | ✅ | `now_unix_s()` 双端时钟；`reposition(days)` 按需求解、`World.days` 缓存键、`with_days/set_days`；业务层零 `now_days()` 残留；双端对拍 + 切换刷新测试（156 项） |
 | A0.5 | CJK 字体子集 | ⬜ | 扫源码 + `world.json` + 动态字表 |
 | A0.6 | 崩溃路径分叉 | ⬜ | wasm 用 `console_error_panic_hook`，桌面保留 `crash.log` |
 | A0.7 | WebGPU 前置检测 | ⬜ | 不可用显示静态说明页 |
@@ -30,6 +30,6 @@
 
 ## 下一步（按 roadmap 顺序）
 
-1. A0.3 trunk 骨架 → 本地 `trunk serve` 起得来
-2. A0.4 时间参数化：`now_unix_s()` 双端时间源 + `days` 可注入 + 桌面/浏览器位置逐项对拍
-3. A0.5 ~ A0.8 收口准备期；A0.8 不达标即 go/no-go（调 A3.3 目标或砍 A2.2），不带体积假设进 Q1
+1. A0.5 CJK 字体子集（扫源码 + `world.json` + 动态字表，≤ 1 MB）
+2. A0.6 崩溃路径分叉 + A0.7 WebGPU 前置检测完善
+3. A0.8 体积/异步回读 spike（**go/no-go**：首包 ≤ 4 MB gzip、`map_async` 不阻塞主线程），不达标即调 A3.3 目标或砍 A2.2
