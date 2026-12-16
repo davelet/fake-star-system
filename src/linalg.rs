@@ -150,21 +150,6 @@ impl Mat4 {
         ]
     }
 
-    pub fn mul(self, o: Self) -> Self {
-        let a = &self.m;
-        let b = &o.m;
-        let mut m = [0.0; 16];
-        for (col, item) in m.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            for row in 0..4 {
-                item[row] = a[row] * b[col * 4]
-                    + a[4 + row] * b[col * 4 + 1]
-                    + a[8 + row] * b[col * 4 + 2]
-                    + a[12 + row] * b[col * 4 + 3];
-            }
-        }
-        Self { m }
-    }
-
     #[cfg(test)]
     pub fn transform_point(self, p: Vec3) -> Vec3 {
         let [x, y, z, w] = self.transform_point4(p);
@@ -247,6 +232,26 @@ impl Mat4 {
     }
 }
 
+/// 矩阵乘法（右乘：`self * o` 先应用 `o` 再应用 `self`）。
+impl std::ops::Mul for Mat4 {
+    type Output = Self;
+
+    fn mul(self, o: Self) -> Self {
+        let a = &self.m;
+        let b = &o.m;
+        let mut m = [0.0; 16];
+        for (col, item) in m.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            for row in 0..4 {
+                item[row] = a[row] * b[col * 4]
+                    + a[4 + row] * b[col * 4 + 1]
+                    + a[8 + row] * b[col * 4 + 2]
+                    + a[12 + row] * b[col * 4 + 3];
+            }
+        }
+        Self { m }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,7 +277,7 @@ mod tests {
     #[test]
     fn mat_mul_identity() {
         let m = Mat4::look_at(Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, Vec3::Z);
-        let i = m.mul(Mat4::IDENTITY);
+        let i = m * Mat4::IDENTITY;
         for (a, b) in m.m.iter().zip(i.m.iter()) {
             assert!((a - b).abs() < 1e-12);
         }

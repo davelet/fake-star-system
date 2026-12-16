@@ -133,7 +133,7 @@ impl Camera {
         let near = (self.dist * 1e-7).max(1e-12);
         let far = (self.dist * 1e8).max(near * 1e6);
         let proj = Mat4::perspective(FOV_Y, aspect.max(1e-6), near, far);
-        proj.mul(view)
+        proj * view
     }
 
     /// 相机相对坐标（`world - eye`）→ 裁剪空间。GPU 顶点上传用。
@@ -145,7 +145,7 @@ impl Camera {
         let view = Mat4::look_at(Vec3::ZERO, rel_target, Vec3::Z);
         let near = (self.dist * 1e-7).max(1e-12);
         let far = (self.dist * 1e8).max(near * 1e6);
-        Mat4::perspective(FOV_Y, aspect.max(1e-6), near, far).mul(view)
+        Mat4::perspective(FOV_Y, aspect.max(1e-6), near, far) * view
     }
 
     /// 世界坐标 → 屏幕像素（含视锥剔除）。`rect` 为画布矩形（points）。

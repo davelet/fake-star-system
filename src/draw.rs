@@ -1207,7 +1207,7 @@ fn segment_distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 
 /// 悬停命中的轨道：名字、配色、世界坐标采样点（高亮时直接重画，不再算一遍）、
 /// 以及「点它该跳到哪」——天体当前所在的世界坐标。
-pub(crate) struct OrbitHit {
+pub struct OrbitHit {
     pub name: String,
     pub rgb: [u8; 3],
     pub pts: Vec<Vec3>,

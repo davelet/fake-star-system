@@ -3,6 +3,11 @@ name = "fake-star-system"
 version = "0.4.0"
 edition = "2024"
 
+# 双目标（roadmap A0.2）：rlib 供桌面 bin 与测试复用；cdylib 供 wasm 入口打包。
+[lib]
+name = "fake_star_system"
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 bytemuck = { version = "1", features = ["derive"] }
 eframe = "0.38"
@@ -14,3 +19,11 @@ serde_json = "1"
 [build-dependencies]
 flate2 = "1"
 serde_json = "1"
+
+# wasm 入口（roadmap A0.2）：仅 wasm32 生效，桌面构建不受影响。
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1"
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = "0.3"

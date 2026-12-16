@@ -1,0 +1,7 @@
+# windows-gnu 的 ld 对 cdylib 有 65535 个导出序号上限：rustc 在 gnu 目标上
+# 自动导出全部符号（wgpu/egui 泛型单态化后超过 16 万），链接报
+# "export ordinal too large"。host 侧 cdylib 没有实际消费者（wasm 产物走
+# wasm-ld，与 mingw 无关），导出清零即可；仅对本机 gnu 工具链生效，
+# CI 的 MSVC / Linux 不读这一段。
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=-Wl,--exclude-all-symbols"]
