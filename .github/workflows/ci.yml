@@ -165,10 +165,11 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install deps + Chromium
+      - name: Install deps + Chromium + Xvfb
         run: |
           npm install --no-save playwright pngjs
           npx playwright install --with-deps chromium
+          sudo apt-get install -y -qq xvfb
 
       - name: Serve dist under a sub-path
         # 按 GitHub Pages 项目页的形状（/<repo>/）起服务：wasm/js 的 URL 一旦退回绝对根路径
@@ -191,11 +192,14 @@ jobs:
           done
 
       - name: Run smoke
-        # swiftshader flags 写在 tools/smoke.mjs 内（--enable-unsafe-webgpu --use-angle=swiftshader）
-        # SMOKE_ARTIFACT_DIR 让脚本把首帧/打字后的截图落盘，失败时随 artifact 回传
+        # swiftshader flags 写在 tools/smoke.mjs 内（--enable-unsafe-webgpu --use-angle=swiftshader）。
+        # 这台 Linux runner 的 headless 截图路径会整页抓成纯白（连 body 底色都没有），
+        # 故用 Xvfb + 有头窗口走正常合成；SMOKE_HEADED=1 切有头，
+        # SMOKE_ARTIFACT_DIR 让脚本把首帧/打字后的截图落盘，失败时随 artifact 回传。
         env:
           SMOKE_ARTIFACT_DIR: ${{ runner.temp }}/smoke-artifacts
-        run: node tools/smoke.mjs http://127.0.0.1:8123/fake-star-system/
+          SMOKE_HEADED: "1"
+        run: xvfb-run -a -s "-screen 0 1280x720x24" node tools/smoke.mjs http://127.0.0.1:8123/fake-star-system/
 
       - name: Upload smoke screenshots
         # 只在失败时上传：整屏单色 / 空画面这类问题看截图比看日志快

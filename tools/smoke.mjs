@@ -85,8 +85,10 @@ function meanColor(buf) {
     b += png.data[i + 2];
     n++;
   }
-  return `rgb(${Math.round(r / n)},${Math.round(g / n)},${Math.round(b / n)})`;
+  return { r: Math.round(r / n), g: Math.round(g / n), b: Math.round(b / n) };
 }
+
+const rgbText = (c) => `rgb(${c.r},${c.g},${c.b})`;
 
 /** 失败时把截图落盘（CI 用 SMOKE_ARTIFACT_DIR 指到 artifact 目录）。 */
 function saveShot(name, buf) {
@@ -99,7 +101,10 @@ function saveShot(name, buf) {
 }
 
 const browser = await chromium.launch({
-  headless: true,
+  // 默认无头；CI 在 Xvfb 下用 SMOKE_HEADED=1 跑有头窗口。
+  // 原因：这台 Linux runner 的 headless 截图路径会把整页（连 body 底色）抓成纯白，
+  // 探针自检可以确认这一点；有头 + Xvfb 走正常合成，截图才可信。
+  headless: process.env.SMOKE_HEADED !== "1",
   args: [
     "--enable-unsafe-webgpu",
     "--use-angle=swiftshader",
@@ -117,6 +122,21 @@ const browser = await chromium.launch({
 });
 
 try {
+  // 0) 截图管线自检：一页纯红背景，若抓回来不是红，说明环境本身抓不到画面
+  //    （Linux headless 上实测整页纯白，连 body 底色都没有），像素断言无意义。
+  const probePage = await browser.newPage();
+  await probePage.setContent(
+    '<body style="margin:0;height:100vh;background:#ff0000"></body>',
+  );
+  const probeMean = meanColor(await probePage.screenshot());
+  await probePage.close();
+  console.log(`[smoke] 截图管线自检（纯红探针）→ ${rgbText(probeMean)}`);
+  if (probeMean.r < 200 || probeMean.g > 40 || probeMean.b > 40) {
+    fail(
+      `截图管线不可用：纯红探针抓成 ${rgbText(probeMean)}（headless 合成路径坏了）`,
+    );
+  }
+
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   const errors = [];
   const logs = [];
@@ -172,7 +192,7 @@ try {
   // 2) 非背景像素
   const { ratio } = nonBackgroundRatio(first);
   console.log(
-    `[smoke] 非背景像素比例 ${(ratio * 100).toFixed(2)}%（平均色 ${meanColor(first)}，目标 ${BG.join(",")}）`,
+    `[smoke] 非背景像素比例 ${(ratio * 100).toFixed(2)}%（平均色 ${rgbText(meanColor(first))}，目标 ${BG.join(",")}）`,
   );
   if (ratio < NON_BG_MIN) {
     fail(`画面几乎为空：非背景像素 ${(ratio * 100).toFixed(2)}% < ${NON_BG_MIN * 100}%`);
@@ -195,7 +215,7 @@ try {
   saveShot("after-type.png", afterType);
   const changed = diffRatio(first, afterType);
   console.log(
-    `[smoke] 输入后画面变化率 ${(changed * 100).toFixed(2)}%（平均色 ${meanColor(afterType)}）`,
+    `[smoke] 输入后画面变化率 ${(changed * 100).toFixed(2)}%（平均色 ${rgbText(meanColor(afterType))}）`,
   );
   // 区分「渲染空转」与「渲染进程崩了」：能求值说明页面还活着
   const alive = await page
