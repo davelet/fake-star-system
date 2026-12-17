@@ -5,13 +5,14 @@
 target = "index.html"
 dist = "dist"
 
-# A0.7 / A1.1：WebGPU 前置检测与初始化三态——no-webgpu / adapter-failed 都不进 wasm，
-# 只显示 index.html 里的对应说明页（ok 态才动态 import）。
-# 默认注入的 loader 无条件 import JS + wasm；这里换成条件加载：
-# 同步脚本已拦下 no-webgpu（及 ?fauxno / ?fauxadapter 自检态）时 fallback 已可见，
-# 此处只补 adapter 探测：navigator.gpu 存在但 requestAdapter() 失败 → adapter-failed。
-# preload 同样置空，避免无谓预取。
+# A0.7 / A1.1 / A1.3：WebGPU 前置检测 + 初始化三态 + 首屏分阶段 loading。
+# no-webgpu / adapter-failed / fauxfail 自检态都不进 wasm，只显示 index.html 的对应界面。
+# loader 流程：同步脚本拦下非 ok 态（fallback 或失败态已可见）→ adapter 双探测 →
+# 自己 fetch wasm（ReadableStream 按 Content-Length 上报 0-70%）→ 传 ArrayBuffer 给
+# glue 实例化（70-90% 数据阶段由 web.rs 上报，首帧 90-100% 由 app.rs 收尾）。
+# 任何阶段抛错 → fssLoading("fail") 出「重试」按钮（location.reload）。
+# preload 置空，避免无谓预取。
 # 模板占位符只有 {base} / {js} / {wasm}（trunk 自动填充），其余大括号是字面量。
-pattern_script = "<script type=\"module\">if (document.getElementById(\"fallback\").hidden) { let ok = false; try { const a = await navigator.gpu.requestAdapter(); if (a) { const d = await a.requestDevice(); ok = !!d; if (d) d.destroy(); } } catch (e) {} if (ok) { const m = await import('{base}{js}'); const wasm = await m.default({ module_or_path: '{base}{wasm}' }); window.wasmBindings = m; dispatchEvent(new CustomEvent(\"TrunkApplicationStarted\", { detail: wasm })); } else { window.fssFallback(\"adapter-failed\"); } }</script>"
+pattern_script = "<script type=\"module\">if (document.getElementById(\"fallback\").hidden && document.getElementById(\"loading-fail\").hidden) { let ok = false; try { const a = await navigator.gpu.requestAdapter(); if (a) { const d = await a.requestDevice(); ok = !!d; if (d) d.destroy(); } } catch (e) {} if (!ok) { window.fssFallback(\"adapter-failed\"); } else { try { window.fssLoading(\"wasm\", 0); const resp = await fetch('{base}{wasm}'); if (!resp.ok) throw new Error(\"wasm 下载失败：HTTP \" + resp.status); const total = Number(resp.headers.get(\"Content-Length\")) || 0; let bytes; if (resp.body && total > 0) { const reader = resp.body.getReader(); const chunks = []; let received = 0; for (;;) { const r = await reader.read(); if (r.done) break; chunks.push(r.value); received += r.value.length; window.fssLoading(\"wasm\", (received / total) * 70); } bytes = new Uint8Array(received); let off = 0; for (const c of chunks) { bytes.set(c, off); off += c.length; } } else { bytes = new Uint8Array(await resp.arrayBuffer()); window.fssLoading(\"wasm\", 70); } window.fssLoading(\"data\", 75); const m = await import('{base}{js}'); const wasm = await m.default({ module_or_path: bytes }); window.wasmBindings = m; dispatchEvent(new CustomEvent(\"TrunkApplicationStarted\", { detail: wasm })); } catch (e) { window.fssLoading(\"fail\", 0, String((e && e.message) || e)); } } }</script>"
 pattern_preload = ""
 

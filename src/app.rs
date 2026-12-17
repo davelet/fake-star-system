@@ -667,6 +667,10 @@ impl eframe::App for SolarApp {
 impl SolarApp {
     /// 每帧逻辑：输入、画布、浮动面板。抽出来便于无头单元测试直接驱动。
     pub fn tick(&mut self, ui: &mut egui::Ui) {
+        // A1.3 首帧收尾：隐藏 loading 覆盖层（web.rs 内部幂等，桌面端不编译）
+        #[cfg(target_arch = "wasm32")]
+        crate::web::on_first_frame();
+
         let rect = ui.max_rect();
 
         // 画质档位：首帧补真实像素数 → 帧时自适应 → 推给渲染层。

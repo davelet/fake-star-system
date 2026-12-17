@@ -12,12 +12,34 @@
     #fallback [data-fb][hidden] { display: none; }
     #fallback ul { text-align: left; max-width: 34rem; margin: 0.5rem auto 0; }
     #fallback li { margin: 0.35rem 0; }
+    /* A1.3 首屏分阶段 loading：进度条 + 三阶段文案 + 失败可重试 */
+    #loading { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1rem; padding: 2rem; color: #c8d2e0; font-family: system-ui, sans-serif; text-align: center; background: #0b0e14; z-index: 10; }
+    #loading[hidden] { display: none; }
+    #loading h1 { margin: 0; font-weight: 500; letter-spacing: 0.06em; }
+    #loading-bar { width: min(22rem, 70vw); height: 0.45rem; border-radius: 999px; background: #1c2433; overflow: hidden; }
+    #loading-fill { height: 100%; width: 0; border-radius: 999px; background: #4f8cff; transition: width 0.25s ease; }
+    #loading-text { margin: 0; font-size: 0.95rem; color: #8fa1b8; min-height: 1.4em; }
+    #loading-fail { display: flex; flex-direction: column; align-items: center; gap: 0.9rem; max-width: 34rem; }
+    #loading-fail[hidden] { display: none; }
+    #loading-fail-msg { margin: 0; color: #ff8f8f; white-space: pre-wrap; text-align: left; overflow-wrap: anywhere; }
+    #loading button { padding: 0.55rem 1.6rem; border: 0; border-radius: 0.5rem; background: #4f8cff; color: #fff; font-size: 1rem; cursor: pointer; }
+    #loading button:hover { background: #6ba0ff; }
   </style>
   <!-- data-target-name 指向 lib cdylib 产物（bin 在 wasm 下只是空壳），wasm_start 从这里启动 -->
   <link data-trunk rel="rust" href="Cargo.toml" data-target-name="fake_star_system" data-wasm-opt="z" />
 </head>
 <body>
   <canvas id="fake_star_system_canvas"></canvas>
+  <!-- A1.3 首屏分阶段 loading：wasm 下载 → 数据解析 → 首帧；失败可重试 -->
+  <div id="loading">
+    <h1>fake star system</h1>
+    <div id="loading-bar"><div id="loading-fill"></div></div>
+    <p id="loading-text">正在准备…</p>
+    <div id="loading-fail" hidden>
+      <p id="loading-fail-msg"></p>
+      <button type="button" onclick="location.reload()">重试</button>
+    </div>
+  </div>
   <!-- A1.1 初始化三态：ok（进 wasm）/ no-webgpu / adapter-failed；崩溃页由 web.rs 覆盖此区域 -->
   <div id="fallback" hidden>
     <div data-fb="no-webgpu" hidden>
@@ -39,11 +61,18 @@
       </ul>
       <p>也可改用最新版 Chrome / Edge 桌面版再试。</p>
     </div>
+    <div data-fb="crash" hidden>
+      <h1>fake star system</h1>
+      <p>应用启动或运行时崩溃，以下是错误信息（可连同浏览器控制台日志反馈）：</p>
+      <pre id="crash-msg" style="text-align:left;white-space:pre-wrap;max-width:42rem;overflow-wrap:anywhere"></pre>
+      <p><button type="button" onclick="location.reload()" style="padding:0.55rem 1.6rem;border:0;border-radius:0.5rem;background:#4f8cff;color:#fff;font-size:1rem;cursor:pointer">重试</button></p>
+    </div>
   </div>
   <script>
     // 三态分发：按 id 显示对应文案块并藏画布。同步脚本先拦 no-webgpu / 自检态，
     // adapter 探测（异步）在 Trunk 注入的 module loader 里完成。
     window.fssFallback = function (id) {
+      document.getElementById("loading").hidden = true;
       document.getElementById("fallback").hidden = false;
       document.getElementById("fake_star_system_canvas").style.display = "none";
       var blocks = document.querySelectorAll("#fallback [data-fb]");
@@ -51,10 +80,44 @@
         blocks[i].hidden = blocks[i].getAttribute("data-fb") !== id;
       }
     };
+    // A1.3 分阶段进度：stage = wasm / data / frame / done / fail
+    // pct 为 0-100 的总进度（loader 按阶段映射：wasm 下载 0-70，数据 70-90，首帧 90-100）。
+    var STAGE_TEXT = {
+      wasm: "正在下载运行时…",
+      data: "正在解析天体数据…",
+      frame: "正在渲染首帧…",
+      done: "即将进入场景…"
+    };
+    window.fssLoading = function (stage, pct, errMsg) {
+      var loading = document.getElementById("loading");
+      if (loading.hidden) return;
+      if (stage === "fail") {
+        document.getElementById("loading-fill").style.width = "100%";
+        document.getElementById("loading-fill").style.background = "#c05656";
+        document.getElementById("loading-text").textContent = "加载失败";
+        document.getElementById("loading-fail-msg").textContent =
+          "加载过程中出错：" + (errMsg || "未知错误") + "\n请检查网络后点击「重试」。";
+        document.getElementById("loading-fail").hidden = false;
+        return;
+      }
+      if (stage === "done") {
+        loading.hidden = true;
+        return;
+      }
+      var text = STAGE_TEXT[stage] || "正在加载…";
+      if (stage === "wasm" && pct > 0 && pct < 100) {
+        text += " " + Math.round(pct) + "%";
+      }
+      document.getElementById("loading-text").textContent = text;
+      document.getElementById("loading-fill").style.width =
+        Math.max(0, Math.min(100, pct)) + "%";
+    };
     var q = window.location.search;
-    // 自检入口（与 ?fauxpanic=1 同模式）：?fauxno=1 / ?fauxadapter=1 强制复现对应态
+    // 自检入口（与 ?fauxpanic=1 同模式）：
+    // ?fauxno=1 / ?fauxadapter=1 强制复现对应态；?fauxfail=1 模拟加载失败（重试按钮路径）
     if (q.indexOf("fauxno") >= 0) window.fssFallback("no-webgpu");
     else if (q.indexOf("fauxadapter") >= 0) window.fssFallback("adapter-failed");
+    else if (q.indexOf("fauxfail") >= 0) window.fssLoading("fail", 0, "A1.3 自检：人为加载失败（?fauxfail=1 触发）");
     else if (!navigator.gpu) window.fssFallback("no-webgpu");
   </script>
 </body>
