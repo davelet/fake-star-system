@@ -61,6 +61,7 @@
 ## 已决定不做
 
 - **B1 常驻搜索框**（2026-12-17）：放弃。**理由不是「不需要中文」**——中文名匹配器仍在（`src/tests.rs:3062` 断言 `cat.search("火星")` 命中火星），只是当前没有把输入法上屏文本接进来的通道；放弃是因为收益不抵成本：为一个非日常查询路径要引入常驻输入框的焦点让路、`Tab` / `Esc` 的优先级协商、与 typeahead HUD 抢顶部，还要放宽 `tools/smoke.mjs` 的 `activeElement === fake_star_system_canvas` 断言。而拼音是等价可达路径，且有回归保护（`src/tests.rs:3028` `hx`→火星、`3052` `huoxing`→火星）。隐式 typeahead 保持现状；README 改为区分「输入通道」与「匹配器」：通道只吃按键，中文名请打拼音。**实现注（重启入口）**：中文输入法上屏走 `Event::Ime(ImeEvent::Commit)`（桌面 winit `Ime::Commit` / 浏览器 `compositionend`），不是 `Event::Text`，而 egui 只在 `TextEdit` 持焦点时才产出 `IMEOutput`（桌面据此 `set_ime_allowed`、浏览器据此定位 text agent，见 `eframe-0.38.0/src/web/text_agent.rs:243`）。
+- **B3 键盘可达性**（2026-12-17）：放弃。**理由**：Tab 焦点环与现有「Tab 切纯净地图」语义直接冲突，焦点让路协商的复杂度刚在 B1 评估过一轮；方向键巡览要给画布拾取做键盘化并牵动大量测试；无鼠标设备场景占比低，不抵成本。`esc_action` 的 Esc 分级（B2）不受影响。屏读 B4 失去前置，维持 2028 延后（若重启 B3 才有意义）。
 
 ## 已备交付且已上线
 
