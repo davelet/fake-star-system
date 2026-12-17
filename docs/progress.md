@@ -54,9 +54,13 @@
 
 ## 下一步（按 roadmap 顺序）
 
-1. Q1 剩余：B1 常驻搜索框（浏览器隐形输入框对中文 IME 不友好）、B3 键盘可达性（Tab 焦点环 / 方向键巡览）、D3 测试 167 → 200+
+1. Q1 剩余：B3 键盘可达性（Tab 焦点环 / 方向键巡览）、D3 测试 167 → 200+
 2. A1.4 收尾：自定义域、缓存头（要长缓存走 Cloudflare Pages 方案，Pages 不读 `_headers`）、回滚演练（手册写「重跑上个 tag 的 run」，未实战）、Firefox / Safari 实机各过一遍（现只 Chromium 的 Linux + Windows 两条路）
 3. A1.4 后进 A2（深链 / 截图导出 / 分享卡 / 触控 / 移动画质档）
+
+## 已决定不做
+
+- **B1 常驻搜索框**（2026-12-17）：放弃。**理由不是「不需要中文」**——中文名匹配器仍在（`src/tests.rs:3062` 断言 `cat.search("火星")` 命中火星），只是当前没有把输入法上屏文本接进来的通道；放弃是因为收益不抵成本：为一个非日常查询路径要引入常驻输入框的焦点让路、`Tab` / `Esc` 的优先级协商、与 typeahead HUD 抢顶部，还要放宽 `tools/smoke.mjs` 的 `activeElement === fake_star_system_canvas` 断言。而拼音是等价可达路径，且有回归保护（`src/tests.rs:3028` `hx`→火星、`3052` `huoxing`→火星）。隐式 typeahead 保持现状；README 改为区分「输入通道」与「匹配器」：通道只吃按键，中文名请打拼音。**实现注（重启入口）**：中文输入法上屏走 `Event::Ime(ImeEvent::Commit)`（桌面 winit `Ime::Commit` / 浏览器 `compositionend`），不是 `Event::Text`，而 egui 只在 `TextEdit` 持焦点时才产出 `IMEOutput`（桌面据此 `set_ime_allowed`、浏览器据此定位 text agent，见 `eframe-0.38.0/src/web/text_agent.rs:243`）。
 
 ## 已备交付且已上线
 
