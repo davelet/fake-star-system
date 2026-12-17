@@ -112,5 +112,11 @@ jobs:
         with:
           path: dist/
 
+      # deploy-pages 按「本 run 的 artifacts 列表」找 github-pages，与 upload-artifact
+      # 的 finalize 之间有秒级最终一致窗口（实测撞过一次 Found 0 artifact(s) 直接失败）。
+      # 留 10 s 稳定期，仍远低于回滚 ≤1 分钟的验收线。
+      - name: Wait out artifact-list propagation
+        run: sleep 10
+
       - id: deploy
         uses: actions/deploy-pages@v4
