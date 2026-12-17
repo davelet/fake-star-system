@@ -54,7 +54,7 @@ CI 的 `web-smoke` 也按同样形状跑（`dist` 拷到 `$RUNNER_TEMP/site/fake
 
 ## 方案 A：GitHub Pages（默认，零额外账号）
 
-仓库已配 `deploy-pages` job，推 `v*` tag 且门禁全绿后自动部署。
+仓库已配 `deploy-pages` job，推 `v*` tag 且门禁全绿后自动部署；也可用 **Actions → CI → Run workflow**（`workflow_dispatch`）从分支直接发预览，不必为预览造 tag（tag 只留给正式发布）。
 
 首次需要仓库管理员做一次性设置：
 

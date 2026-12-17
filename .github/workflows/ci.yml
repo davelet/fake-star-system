@@ -352,7 +352,9 @@ jobs:
     name: Deploy to GitHub Pages
     # 只依赖 web 的三个门禁：Web 发布不该被 Windows / macOS 二进制构建拖住
     # （站点能发、某个平台的 release 构建失败时，二者应各自独立判断）。
-    if: startsWith(github.ref, 'refs/tags/v')
+    # 触发：tag v*（正式发布）或 workflow_dispatch（手动发预览，可直接从分支发，
+    # 免去为预览造 tag；rollback 就重新跑上一个 tag 的 run）。
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: [web-build, web-smoke, web-smoke-pixels]
     runs-on: ubuntu-latest
     permissions:
