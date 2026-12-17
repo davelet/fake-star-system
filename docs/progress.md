@@ -5,8 +5,9 @@
 
 ## 当前版本
 
-- **v0.5.0**（2026-12-17）：浏览器化落地版——A0 地基 + A1 可用（含 GitHub Pages 上线）+ B2 Esc 分级 + D1 双平台 web 门禁，167 项测试。桌面行为与 v0.4.0 一致（Esc 仍直接关窗，`CollapsePanel` 只在 web 生效）。
-- 上一版 **v0.4.0**（2026-12-16）：画质三档自适应（硬件探测 + 帧时治理），154 项测试。
+- **v0.5.1**（2026-12-17）：工程与发布收尾版——A1.4 完结（`web-rollback.yml` 一键回滚演练 33 s、Chromium 走 CI + Firefox 线上全量过测 + WebKit 验兜底页、缓存决策落定）、smoke 支持 firefox/webkit、B1/B3 明确不做。**无用户可见功能变化**：wasm 与 v0.5.0 同源，167 项测试不变。
+- 上一版 **v0.5.0**（2026-12-17）：浏览器化落地版——A0 地基 + A1 可用（含 GitHub Pages 上线）+ B2 Esc 分级 + D1 双平台 web 门禁，167 项测试。桌面行为与 v0.4.0 一致（Esc 仍直接关窗，`CollapsePanel` 只在 web 生效）。
+- 再上一版 **v0.4.0**（2026-12-16）：画质三档自适应（硬件探测 + 帧时治理），154 项测试。
 - 线上：<https://davelet.github.io/fake-star-system/>（Pages 项目页 + GitHub Actions 构建，`/version.json` 可追溯 commit）。
 
 ## 工作包状态（对照 roadmap 第 3 节）
