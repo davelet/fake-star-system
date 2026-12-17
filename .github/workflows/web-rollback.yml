@@ -1,0 +1,116 @@
+# A1.4 一键回滚：把某个历史 tag 的 web-dist 产物直接重新部署到 GitHub Pages。
+#
+# 与「重跑上个 tag 的整条 run」（docs/web-deploy.md 方案 A 的兜底）的区别：
+# 不重新构建、不跑冒烟、不打桌面 release——下载当时留下的 web-dist 产物即部署，
+# 实测全程约 1 分钟，满足 roadmap A1.4「回滚到上一版 ≤ 1 分钟」的验收线。
+# 产物保留期内（GitHub 默认 90 天）任意 tag 可回滚；超期走兜底（重跑该 tag 的 run）。
+#
+# 用法：
+#   Actions → Web rollback → Run workflow → 填目标 tag（如 v0.4.0）
+#   或 API：POST /repos/{repo}/actions/workflows/web-rollback.yml/dispatches
+#          body {"ref":"master","inputs":{"tag":"v0.4.0"}}
+#
+# 版本追溯（D2）：回滚后线上 version.json 的 version/commit 仍如实反映
+# 被部署的那个 tag 与它的 commit（built_at 是回滚动作的时间）。
+name: Web rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要回滚到的 tag（如 v0.4.0）——与 run_id 二选一"
+        required: false
+      run_id:
+        description: "要回滚到的 run id（其 web-dist 产物被重新部署）——与 tag 二选一"
+        required: false
+
+# 与 deploy-pages 相同的三件套：读代码/产物、写 Pages、OIDC。
+# actions: read 是为了跨 run 下载 web-dist artifact。
+permissions:
+  contents: read
+  actions: read
+  pages: write
+  id-token: write
+
+# 与 ci.yml 的 deploy-pages 共用 pages 并发组：回滚与发布互斥排队，不互相截胡。
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    name: Rollback web (${{ inputs.tag || inputs.run_id }})
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        # 只为 tools/prepare-deploy.mjs（盖 version.json / _headers）
+
+      - name: Locate run carrying web-dist
+        id: find
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_RUN: ${{ inputs.run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "$INPUT_RUN" ] && [ -z "$INPUT_TAG" ]; then
+            echo "::error::tag 与 run_id 至少填一个"
+            exit 1
+          fi
+          if [ -n "$INPUT_RUN" ]; then
+            # 直接指定 run：版本戳用 run 自己的 ref/sha（version.json 如实反映被部署的产物）
+            META=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/$REPO/actions/runs/$INPUT_RUN")
+            RUN_ID="$INPUT_RUN"
+            SHA=$(echo "$META" | python3 -c 'import json,sys; print(json.load(sys.stdin)["head_sha"])')
+            STAMP_VER=$(echo "$META" | python3 -c 'import json,sys; print(json.load(sys.stdin)["head_branch"])')
+          else
+            # 按 tag 找 run：annotated tag 用 ls-remote 的 ^{} peel 行拿 commit sha
+            SHA=$(git ls-remote origin "refs/tags/$INPUT_TAG^{}" | awk '{ print $1 }')
+            if [ -z "$SHA" ]; then
+              SHA=$(git ls-remote origin "refs/tags/$INPUT_TAG" | awk '{ print $1 }')
+            fi
+            echo "tag $INPUT_TAG -> commit $SHA"
+            RUN_ID=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/$REPO/actions/runs?head_sha=$SHA&event=push&per_page=20" \
+              | python3 -c '
+          import json, sys
+          tag = sys.argv[1]
+          runs = json.load(sys.stdin)["workflow_runs"]
+          for r in runs:
+              if r["head_branch"] == tag and r["conclusion"] == "success":
+                  print(r["id"]); break
+          ' "$INPUT_TAG")
+            STAMP_VER="$INPUT_TAG"
+          fi
+          if [ -z "$RUN_ID" ]; then
+            echo "::error::找不到可用 run（tag=$INPUT_TAG run=$INPUT_RUN）——产物可能已超 90 天保留期，走兜底：重跑该 tag 的整条 run 重新构建"
+            exit 1
+          fi
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "ver=$STAMP_VER" >> "$GITHUB_OUTPUT"
+          echo "[rollback] run=$RUN_ID sha=$SHA version=$STAMP_VER"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: dist/
+          run-id: ${{ steps.find.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Stamp version.json + _headers as the rolled-back version
+        run: node tools/prepare-deploy.mjs "${{ steps.find.outputs.ver }}" "${{ steps.find.outputs.sha }}"
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/
+
+      - id: deploy
+        uses: actions/deploy-pages@v4

@@ -1,5 +1,7 @@
 /**
- * D1 web 冒烟：Playwright Chromium + swiftshader 跑一遍首帧与输入链路。
+ * D1 web 冒烟：Playwright + swiftshader 跑一遍首帧与输入链路。
+ * 默认 Chromium（CI 门禁）；SMOKE_BROWSER=firefox|webkit 可换引擎（A1.4 实机过测，
+ * webkit 作 Safari 引擎近似，真 Safari 仍需 macOS 实机）。
  *
  * 用法：node tools/smoke.mjs <url>
  *   <url> 默认 http://127.0.0.1:8123（需先起静态服务器，如 python3 -m http.server）
@@ -16,14 +18,24 @@
  *      （纯 canvas 应用 UI 全由 egui 绘制、DOM 查不到标签，用截图差异作代理；
  *        "跳转后出现目标标签" 的精确断言留到 A3.2 的多浏览器冒烟）
  *
+ * 环境开关：SMOKE_BROWSER / SMOKE_EXPECT_FALLBACK=1（引擎无 WebGPU 时验兜底页）
+ *           SMOKE_HEADED=1 / SMOKE_STRUCTURAL_ONLY=1 / SMOKE_ARTIFACT_DIR
+ *
  * 退出码：全过 0，任一失败 1。失败信息打到 stderr，CI 日志可直接定位。
  */
-import { chromium } from "playwright";
+import { chromium, firefox, webkit } from "playwright";
 import { PNG } from "pngjs";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const url = process.argv[2] || "http://127.0.0.1:8123";
+// SMOKE_BROWSER=chromium（默认）| firefox | webkit
+// A1.4 三浏览器实机：CI 默认仍是 Chromium；firefox / webkit 用于本地/实机过测
+// （webkit 是 Safari 的引擎近似，真 Safari 仍需 macOS 实机，见 progress.md）。
+const KIND = process.env.SMOKE_BROWSER || "chromium";
+// SMOKE_EXPECT_FALLBACK=1：断言页面「应」落到 no-webgpu 兜底态
+// （引擎不支持 WebGPU 时，正确的交付就是干净的兜底页，不是白屏/崩溃）。
+const EXPECT_FALLBACK = process.env.SMOKE_EXPECT_FALLBACK === "1";
 const BG = [0x0b, 0x0e, 0x14]; // index.html 的 body 背景，也是未绘制区
 const NON_BG_MIN = 0.05; // 非背景像素比例下限
 const DIFF_MIN = 0.001; // 打字前后画面变化率下限（0.1% 像素）
@@ -105,12 +117,19 @@ function saveShot(name, buf) {
   console.log(`[smoke] 截图已保存 ${p}`);
 }
 
-const browser = await chromium.launch({
+const launcher = { chromium, firefox, webkit }[KIND];
+if (!launcher) {
+  console.error(`[smoke] FAIL: 未知 SMOKE_BROWSER=${KIND}`);
+  process.exit(1);
+}
+const launchOpts = {
   // 默认无头；CI 在 Xvfb 下用 SMOKE_HEADED=1 跑有头窗口。
   // 原因：这台 Linux runner 的 headless 截图路径会把整页（连 body 底色）抓成纯白，
   // 探针自检可以确认这一点；有头 + Xvfb 走正常合成，截图才可信。
   headless: process.env.SMOKE_HEADED !== "1",
-  args: [
+};
+if (KIND === "chromium") {
+  launchOpts.args = [
     "--enable-unsafe-webgpu",
     "--use-angle=swiftshader",
     "--use-gl=angle",
@@ -124,8 +143,16 @@ const browser = await chromium.launch({
     // Chromium 120+ 默认拒绝 SwiftShader 软渲染，需显式放行
     "--enable-unsafe-swiftshader",
     "--no-sandbox",
-  ],
-});
+  ];
+} else if (KIND === "firefox") {
+  // Firefox 141+ 在 Windows 上默认开 WebGPU；这里再显式放开，覆盖旧版/自建。
+  launchOpts.firefoxUserPrefs = {
+    "dom.webgpu.enabled": true,
+    "webgpu.force-enabled": true,
+  };
+}
+const browser = await launcher.launch(launchOpts);
+console.log(`[smoke] 浏览器 = ${KIND}${EXPECT_FALLBACK ? "（期望兜底态）" : ""}`);
 
 try {
   // 0) 截图管线自检：一页纯红背景，若抓回来不是红，说明环境本身抓不到画面
@@ -173,6 +200,21 @@ try {
       : null;
     return { fallbackShown: !!shown, block };
   });
+  // SMOKE_EXPECT_FALLBACK：引擎没有 WebGPU 时，正确的交付是干净的兜底页
+  // （no-webgpu / adapter-failed），不是白屏也不是崩溃——A1.4 的 webkit/旧引擎路径。
+  if (EXPECT_FALLBACK) {
+    if (!state.fallbackShown) {
+      fail("期望兜底态（引擎无 WebGPU），页面却正常起来了");
+    } else if (state.block === "crash") {
+      fail("兜底态是 crash 崩溃页，不是 no-webgpu / adapter-failed");
+    } else {
+      console.log(`[smoke] 已按预期落到兜底态（${state.block || "未知"}）`);
+      saveShot("fallback.png", await page.screenshot());
+    }
+    if (errors.length) fail(`兜底页仍有报错: ${errors.join(" | ")}`);
+    await browser.close();
+    process.exit(process.exitCode ?? 0);
+  }
   if (state.fallbackShown) {
     fail(`页面落到兜底态（${state.block || "未知"}）——WebGPU 未就绪或崩溃`);
   }
