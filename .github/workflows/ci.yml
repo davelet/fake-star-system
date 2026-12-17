@@ -147,10 +147,13 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  # D1 门禁 2/2：Playwright Chromium 冒烟（swiftshader 软件渲染 WebGPU）。
-  # 三浏览器（Firefox/WebKit）留到 A3.2；这里先立住单浏览器门禁、降低 flaky 风险。
+  # D1 门禁 2/2（结构）：Playwright Chromium + swiftshader 在 Linux 上跑一遍。
+  # 像素级断言不放这里：Linux + SwiftShader(Vulkan) 上画布本身呈现纯白，而同一页面
+  # 藏掉画布后底色正常、纯红探针也正常（见 docs/progress.md 坑位），属该环境的呈现
+  # 差异，不能当成应用渲染失败。这里只验首帧回调、自动聚焦、输入不崩、无报错。
+  # 三浏览器（Firefox/WebKit）留到 A3.2。
   web-smoke:
-    name: web smoke (chromium)
+    name: web smoke (linux, structural)
     runs-on: ubuntu-latest
     needs: web-build
     steps:
@@ -165,11 +168,10 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install deps + Chromium + Xvfb
+      - name: Install deps + Chromium
         run: |
           npm install --no-save playwright pngjs
           npx playwright install --with-deps chromium
-          sudo apt-get install -y -qq xvfb
 
       - name: Serve dist under a sub-path
         # 按 GitHub Pages 项目页的形状（/<repo>/）起服务：wasm/js 的 URL 一旦退回绝对根路径
@@ -191,35 +193,90 @@ jobs:
               echo "子路径取不到 $(basename "$f") —— loader 的 URL 解析坏了"; exit 1; }
           done
 
-      - name: Run smoke
+      - name: Run smoke (structural)
         # swiftshader flags 写在 tools/smoke.mjs 内（--enable-unsafe-webgpu --use-angle=swiftshader）。
-        # 这台 Linux runner 的 headless 截图路径会整页抓成纯白（连 body 底色都没有），
-        # 故用 Xvfb + 有头窗口走正常合成；SMOKE_HEADED=1 切有头，
-        # SMOKE_ARTIFACT_DIR 让脚本把首帧/打字后的截图落盘，失败时随 artifact 回传。
+        # SMOKE_STRUCTURAL_ONLY=1：只断言首帧回调 / 自动聚焦 / 输入不崩 / 无报错，
+        # 像素指标不参与判定（该环境的画布呈现不可信，像素由 web-smoke-pixels 在 Windows 上验）。
+        env:
+          SMOKE_STRUCTURAL_ONLY: "1"
+        run: node tools/smoke.mjs http://127.0.0.1:8123/fake-star-system/
+
+      - name: Stop server
+        if: always()
+        run: kill "$(cat "$RUNNER_TEMP/http.pid")" 2>/dev/null || true
+
+  # D1 门禁 3/3（像素）：像素断言只在 Windows 上做——本地与 windows-latest 的
+  # Chromium + swiftshader 都能正常抓到 WebGPU 画布内容；Linux 上抓不到（原因见上）。
+  # 两个平台合起来才既不丢像素验证、又不被环境差异卡住部署。
+  web-smoke-pixels:
+    name: web smoke (windows, pixels)
+    runs-on: windows-latest
+    needs: web-build
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: dist/
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install deps + Chromium
+        run: |
+          npm install --no-save playwright pngjs
+          npx playwright install chromium
+
+      - name: Serve dist under a sub-path
+        # 与 Linux 侧同形状（/<repo>/）：wasm/js 的 URL 一旦退回绝对根路径就会 404。
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "site"
+          $site = Join-Path $root "fake-star-system"
+          New-Item -ItemType Directory -Force $site | Out-Null
+          Copy-Item dist\* $site -Recurse -Force
+          $srv = Start-Process python -ArgumentList "-m","http.server","8123","--directory","$root" -PassThru -WindowStyle Hidden
+          $srv.Id | Out-File (Join-Path $env:RUNNER_TEMP "http.pid")
+          $base = "http://127.0.0.1:8123/fake-star-system"
+          $ok = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            try { Invoke-WebRequest "$base/" -UseBasicParsing -TimeoutSec 2 | Out-Null; $ok = $true; break }
+            catch { Start-Sleep 1 }
+          }
+          if (-not $ok) { throw "本地静态服务未起来：$base" }
+          foreach ($f in Get-ChildItem dist -Filter *.wasm) {
+            try { Invoke-WebRequest "$base/$($f.Name)" -UseBasicParsing -TimeoutSec 5 | Out-Null }
+            catch { throw "子路径取不到 $($f.Name) —— loader 的 URL 解析坏了" }
+          }
+
+      - name: Run smoke (pixels)
         env:
           SMOKE_ARTIFACT_DIR: ${{ runner.temp }}/smoke-artifacts
-          SMOKE_HEADED: "1"
-        run: xvfb-run -a -s "-screen 0 1280x720x24" node tools/smoke.mjs http://127.0.0.1:8123/fake-star-system/
+        run: node tools/smoke.mjs http://127.0.0.1:8123/fake-star-system/
 
       - name: Upload smoke screenshots
-        # 只在失败时上传：整屏单色 / 空画面这类问题看截图比看日志快
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: smoke-failure
+          name: smoke-failure-windows
           path: ${{ runner.temp }}/smoke-artifacts
           if-no-files-found: warn
 
       - name: Stop server
         if: always()
-        run: kill "$(cat "$RUNNER_TEMP/http.pid")" 2>/dev/null || true
+        shell: pwsh
+        run: |
+          $pidFile = Join-Path $env:RUNNER_TEMP "http.pid"
+          if (Test-Path $pidFile) { Stop-Process -Id (Get-Content $pidFile) -Force -ErrorAction SilentlyContinue }
 
   build:
     name: build (${{ matrix.os }})
     # release 产物只在打 tag 时构建；分支 push / PR 只跑门禁（质量 + web 打包 + web 冒烟）
     # needs 挂上全部门禁：任一红则 release 不产出，兑现「打 tag 前门禁已绿」
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [quality, web-build, web-smoke]
+    needs: [quality, web-build, web-smoke, web-smoke-pixels]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -293,10 +350,10 @@ jobs:
   # 若要 hash 长缓存 + 自定义域，按 docs/web-deploy.md 切到 Cloudflare Pages。
   deploy-pages:
     name: Deploy to GitHub Pages
-    # 只依赖 web 两个门禁：Web 发布不该被 Windows / macOS 二进制构建拖住
+    # 只依赖 web 的三个门禁：Web 发布不该被 Windows / macOS 二进制构建拖住
     # （站点能发、某个平台的 release 构建失败时，二者应各自独立判断）。
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [web-build, web-smoke]
+    needs: [web-build, web-smoke, web-smoke-pixels]
     runs-on: ubuntu-latest
     permissions:
       # job 级 permissions 会把没列出的 scope 全置 none，缺 contents: read 时

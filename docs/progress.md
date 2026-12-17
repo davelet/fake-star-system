@@ -35,7 +35,7 @@
 | 编号 | 工作 | 状态 | 备注 |
 |---|---|---|---|
 | B2 | Esc 语义重定义 | ✅ | `esc_action(is_web, search_open, panel_open)` 纯函数分级：桌面恒 `Close`（kiosk 形态不退让），web 上先 `CollapsePanel`（进纯净地图）再 `ExitFullscreen`；搜索态一律 `None`（Esc 已由 `handle_type_search` 消费）。`web.rs::exit_fullscreen()` 仅在 `fullscreen_element()` 非空时调 `document.exitFullscreen()`、忽略 Promise 拒绝。2 项新测试：分级表 7 条断言 + 桌面 Esc 真的发出 `ViewportCommand::Close` 的端到端接线（两种面板态），搜索态复用既有用例。**手感记录**：`CollapsePanel` 是置 `clean_map=true`（面板、提示、比例尺、gizmo 一起藏，比「收起面板」更重，按 roadmap 定义）；未进浏览器全屏时第二级 `ExitFullscreen` 无副作用，顶层 Esc 表现为无响应（浏览器不允许脚本关窗）。字体子集重生成（1579 字符） |
-| D1 | CI 双目标门禁 | ✅ | `ci.yml` 新增 `web-build`（trunk build --release + shim + gzip 体积抽查 ≤ 4 MB）与 `web-smoke`（Playwright Chromium + swiftshader，`tools/smoke.mjs` 测首帧/非空像素/画布自动聚焦/输入链路，且**按项目页子路径形状**跑（dist 拷到 `site/fake-star-system/` 再起服务器，冒烟前 curl 逐个确认 wasm/js 200）），均跑在分支 push/PR；`build`/`release` 的 `needs` 挂上全部门禁，兑现「打 tag 前门禁已绿」（`deploy-pages` 只挂两个 web 门禁，避免站点被平台二进制构建拖住）。wasm-opt 走 shim：`XDG_CACHE_HOME` 固定 trunk 工具缓存根，shim 经 `WASM_OPT_NODE_SCRIPT` 指向 Node 版 binaryen 132（A0.8 已验证与 wasm-bindgen 0.2.130 组合可用），`chmod +x` 命中 trunk `is_executable` 跳过下载。`web-build` 按 trunk 版本缓存 `~/.cargo/bin/trunk`（源码编译一次后复用），并显式 `setup-node@v4`(22) 因为同一 job 要跑 `npm install binaryen`。冒烟先单浏览器，三浏览器留 A3.2 |
+| D1 | CI 双目标门禁 | ✅ | `ci.yml` 新增 `web-build`（trunk build --release + shim + gzip 体积抽查 ≤ 4 MB）、`web-smoke`（Linux 结构断言）与 `web-smoke-pixels`（Windows 像素断言），覆盖 `tools/smoke.mjs` 的首帧/非空像素/画布自动聚焦/输入链路，且**按项目页子路径形状**跑（dist 拷到 `site/fake-star-system/` 再起服务器，冒烟前逐个确认 wasm/js 200）。像素断言只在 Windows 上判（Linux + SwiftShader 的画布呈现不可信，见坑位），Linux 侧以 `SMOKE_STRUCTURAL_ONLY=1` 只验首帧回调 / 自动聚焦 / 输入不崩 / 无报错；两平台合起来既不丢像素验证、又不被环境差异卡住部署。`build`/`release` 的 `needs` 挂上全部三个 web 门禁，兑现「打 tag 前门禁已绿」（`deploy-pages` 只挂 web 门禁，避免站点被平台二进制构建拖住）。wasm-opt 走 shim：`XDG_CACHE_HOME` 固定 trunk 工具缓存根，shim 经 `WASM_OPT_NODE_SCRIPT` 指向 Node 版 binaryen 132（A0.8 已验证与 wasm-bindgen 0.2.130 组合可用），`chmod +x` 命中 trunk `is_executable` 跳过下载。`web-build` 按 trunk 版本缓存 `~/.cargo/bin/trunk`（源码编译一次后复用），并显式 `setup-node@v4`(22) 因为同一 job 要跑 `npm install binaryen`。冒烟先单浏览器，三浏览器留 A3.2 |
 
 ## 跨期坑位记录
 
@@ -49,6 +49,7 @@
 
 - **部署子路径（GitHub Pages 项目页）**：trunk 默认把 `{base}` 填成 `/`，loader 若拼 `'{base}{wasm}'` 会请求 `/xxx.wasm`——项目页在 `/<repo>/` 下，直接 404、进度卡在下载阶段。现改为 `new URL('{wasm}', document.baseURI)` / `new URL('{js}', document.baseURI)` 相对解析，根路径、`/<repo>/`、Cloudflare Pages 通用；**不要再改回拼 `{base}`**。本地验法：把 dist 拷到 `preview/<repo>/`、`python -m http.server` 起在 `preview/`，访问 `/<repo>/` 即可（见 `docs/web-deploy.md` 的「本地预检」）。
 - **首屏两个超时**：wasm 下载走 `AbortSignal.timeout(60 s)`（抓网络挂起）；启动看门狗从 `data` 阶段（wasm 已下载、glue 即将实例化）起算 30 s，覆盖「GPU 设备初始化卡住」与「首帧卡住」两段——只在 `frame` 阶段起算的话，eframe 在 creator 之前挂死会把用户永远停在 75%。两者都落到失败态 + 重试。
+- **Linux + SwiftShader 的画布是纯白（未解决，已隔离）**：ubuntu-latest 的 Chromium + swiftshader 上，页面与截图管线都正常（纯红探针 `rgb(255,0,0)`、藏掉画布后平均色 `rgb(11,14,20)` 即 `#0b0e14` 底色、页面无 pageerror），但**有画布时整页 `rgb(255,255,255)`、PNG 仅 616 字节**——即 WebGPU 画布内容在该后端呈现为白。已试并排除：`createImageBitmap(canvas)` 页内读回（本地实测恒为 `rgb(0,0,0)`，Chromium 不把 WebGPU 画布内容暴露给 2D 拷贝）、`--disable-gpu-compositing` + `--enable-unsafe-swiftshader`、`--disable-vulkan-surface`、Xvfb 有头窗口、favicon 404。**结论：不是截图/钩子问题，是渲染呈现差异**（同 adapter 指纹 `google / swiftshader` 在 Windows 上正常：非背景 14.3–14.7%、打字变化 5.4–5.8%）。故像素断言放 Windows runner（`web-smoke-pixels`），Linux 侧降为结构断言；真因（wgpu 30 / Dawn-SwiftShader-Vulkan）待查，查到后再把像素断言收回 Linux。
 
 ## 下一步（按 roadmap 顺序）
 
@@ -58,4 +59,4 @@
 ## 已备交付但未上线
 
 - `A1.4` 的部署资源：`.github/workflows/ci.yml` 里的 `deploy-pages` job（GitHub Pages，推 tag 后部署 dist）、`tools/prepare-deploy.mjs`（version.json + `_headers`）、`docs/web-deploy.md`（部署/回滚手册 + 本地预检）。等用户提供账号/域名后按手册上线。
-- `D1` 的 web 门禁已写入 `.github/workflows/ci.yml`，需 push 后在 GitHub Actions 实跑确认 Linux + swiftshader 的首帧冒烟稳定（本机 Windows 侧已验证脚本逻辑）。
+- `D1` 的 web 门禁已写入 `.github/workflows/ci.yml`，需 push 后在 GitHub Actions 实跑确认 Linux 结构断言与 Windows 像素断言两侧都稳定（本机 Windows 侧已两模式验证）。

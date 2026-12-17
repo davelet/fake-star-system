@@ -27,6 +27,11 @@ const url = process.argv[2] || "http://127.0.0.1:8123";
 const BG = [0x0b, 0x0e, 0x14]; // index.html 的 body 背景，也是未绘制区
 const NON_BG_MIN = 0.05; // 非背景像素比例下限
 const DIFF_MIN = 0.001; // 打字前后画面变化率下限（0.1% 像素）
+// Linux + SwiftShader(Vulkan) 上画布本身呈现纯白（藏画布后底色正常、纯红探针正常，
+// 有画布整页 255），属该环境的呈现差异，不能当成应用渲染失败。
+// 结构模式（SMOKE_STRUCTURAL_ONLY=1）只断言首帧回调 / 自动聚焦 / 无报错 / 输入不崩，
+// 像素指标只打印；像素断言由 Windows runner 承担（见 ci.yml 的 web-smoke-pixels）。
+const STRUCTURAL_ONLY = process.env.SMOKE_STRUCTURAL_ONLY === "1";
 
 const fail = (msg) => {
   console.error(`[smoke] FAIL: ${msg}`);
@@ -125,17 +130,20 @@ const browser = await chromium.launch({
 try {
   // 0) 截图管线自检：一页纯红背景，若抓回来不是红，说明环境本身抓不到画面
   //    （Linux headless 上实测整页纯白，连 body 底色都没有），像素断言无意义。
-  const probePage = await browser.newPage();
-  await probePage.setContent(
-    '<body style="margin:0;height:100vh;background:#ff0000"></body>',
-  );
-  const probeMean = meanColor(await probePage.screenshot());
-  await probePage.close();
-  console.log(`[smoke] 截图管线自检（纯红探针）→ ${rgbText(probeMean)}`);
-  if (probeMean.r < 200 || probeMean.g > 40 || probeMean.b > 40) {
-    fail(
-      `截图管线不可用：纯红探针抓成 ${rgbText(probeMean)}（headless 合成路径坏了）`,
+  //    结构模式不做截图，跳过。
+  if (!STRUCTURAL_ONLY) {
+    const probePage = await browser.newPage();
+    await probePage.setContent(
+      '<body style="margin:0;height:100vh;background:#ff0000"></body>',
     );
+    const probeMean = meanColor(await probePage.screenshot());
+    await probePage.close();
+    console.log(`[smoke] 截图管线自检（纯红探针）→ ${rgbText(probeMean)}`);
+    if (probeMean.r < 200 || probeMean.g > 40 || probeMean.b > 40) {
+      fail(
+        `截图管线不可用：纯红探针抓成 ${rgbText(probeMean)}（headless 合成路径坏了）`,
+      );
+    }
   }
 
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
@@ -169,10 +177,14 @@ try {
     fail(`页面落到兜底态（${state.block || "未知"}）——WebGPU 未就绪或崩溃`);
   }
 
-  // 等首帧真正画出来（首帧回调后 egui 还要提交一帧到 canvas）
-  await page.waitForTimeout(1500);
-  const first = await page.screenshot();
-  saveShot("first.png", first);
+  // 等首帧真正画出来（首帧回调后 egui 还要提交一帧到 canvas）。
+  // 结构模式下跳过所有截图（该环境的画布呈现不可信，见文件头的 STRUCTURAL_ONLY 说明）。
+  let first = null;
+  if (!STRUCTURAL_ONLY) {
+    await page.waitForTimeout(1500);
+    first = await page.screenshot();
+    saveShot("first.png", first);
+  }
 
   // 记录实际建出来的适配器：Linux + swiftshader 与 Windows 走的后端不同，
   // 出整屏单色时第一时间要能判断是哪个 adapter。
@@ -192,17 +204,15 @@ try {
 
   // 归因探针：藏掉画布再抓一张。若这一张是暗色底（#0b0e14 附近），说明白屏来自
   // 画布内容本身；若仍然全白，则是页面/合成层的问题。Linux 软渲染下两者含义完全不同。
-  const hiddenShot = await page.evaluate(async () => {
-    const cv = document.getElementById("fake_star_system_canvas");
-    cv.style.display = "none";
-    return true;
-  });
-  if (hiddenShot) {
+  if (first) {
+    await page.evaluate(() => {
+      document.getElementById("fake_star_system_canvas").style.display = "none";
+    });
     await page.waitForTimeout(150);
-    const noCanvas = meanColor(await page.screenshot());
-    saveShot("no-canvas.png", await page.screenshot());
+    const noCanvasBuf = await page.screenshot();
+    saveShot("no-canvas.png", noCanvasBuf);
     console.log(
-      `[smoke] 藏掉画布后平均色 ${rgbText(noCanvas)}（预期接近 ${BG.join(",")}）`,
+      `[smoke] 藏掉画布后平均色 ${rgbText(meanColor(noCanvasBuf))}（预期接近 ${BG.join(",")}）`,
     );
     await page.evaluate(() => {
       const cv = document.getElementById("fake_star_system_canvas");
@@ -210,15 +220,15 @@ try {
       // 藏/显会丢焦点，恢复时补回来，别污染后面的自动聚焦断言
       cv.focus();
     });
-  }
 
-  // 2) 非背景像素
-  const { ratio } = nonBackgroundRatio(first);
-  console.log(
-    `[smoke] 非背景像素比例 ${(ratio * 100).toFixed(2)}%（平均色 ${rgbText(meanColor(first))}，目标 ${BG.join(",")}）`,
-  );
-  if (ratio < NON_BG_MIN) {
-    fail(`画面几乎为空：非背景像素 ${(ratio * 100).toFixed(2)}% < ${NON_BG_MIN * 100}%`);
+    // 2) 非背景像素
+    const { ratio } = nonBackgroundRatio(first);
+    console.log(
+      `[smoke] 非背景像素比例 ${(ratio * 100).toFixed(2)}%（平均色 ${rgbText(meanColor(first))}，目标 ${BG.join(",")}）`,
+    );
+    if (ratio < NON_BG_MIN) {
+      fail(`画面几乎为空：非背景像素 ${(ratio * 100).toFixed(2)}% < ${NON_BG_MIN * 100}%`);
+    }
   }
 
   // 3) 键盘可达：不手动 focus，画布应已在 done 阶段拿到焦点（防 tabindex / focus 回归）
@@ -228,32 +238,38 @@ try {
     fail(`画布未自动获得焦点（activeElement=${active || "null"}）——tabindex / focus 回归`);
   }
 
-  // 4) 输入链路：连打 3 字符，画面应变化、且无脚本错误
+  // 4) 输入链路：连打 3 字符；像素平台比画面变化，结构平台只验「没崩、没新报错」
   for (const c of ["m", "a", "r"]) {
     await page.keyboard.type(c);
     await page.waitForTimeout(120);
   }
   await page.waitForTimeout(600);
-  const afterType = await page.screenshot();
-  saveShot("after-type.png", afterType);
-  const changed = diffRatio(first, afterType);
-  console.log(
-    `[smoke] 输入后画面变化率 ${(changed * 100).toFixed(2)}%（平均色 ${rgbText(meanColor(afterType))}）`,
-  );
+  if (first) {
+    const afterType = await page.screenshot();
+    saveShot("after-type.png", afterType);
+    const changed = diffRatio(first, afterType);
+    console.log(
+      `[smoke] 输入后画面变化率 ${(changed * 100).toFixed(2)}%（平均色 ${rgbText(meanColor(afterType))}）`,
+    );
+    if (changed < DIFF_MIN) {
+      fail(`输入无响应：画面变化 ${(changed * 100).toFixed(3)}% < ${DIFF_MIN * 100}%`);
+    }
+  }
   // 区分「渲染空转」与「渲染进程崩了」：能求值说明页面还活着
   const alive = await page
     .evaluate(() => !!document.getElementById("fake_star_system_canvas"))
     .catch((e) => `dead: ${e.message.split("\n")[0]}`);
   console.log(`[smoke] 页面存活检查 = ${alive}`);
-  if (changed < DIFF_MIN) {
-    fail(`输入无响应：画面变化 ${(changed * 100).toFixed(3)}% < ${DIFF_MIN * 100}%`);
-  }
   if (errors.length) {
     fail(`页面报错：\n  ${errors.join("\n  ")}`);
   }
 
   if (!process.exitCode) {
-    console.log("[smoke] PASS 首帧 / 非空画面 / 自动聚焦 / 输入链路均正常");
+    console.log(
+      STRUCTURAL_ONLY
+        ? "[smoke] PASS（结构模式）首帧回调 / 自动聚焦 / 输入不崩 / 无报错均正常"
+        : "[smoke] PASS 首帧 / 非空画面 / 自动聚焦 / 输入链路均正常",
+    );
   } else if (logs.length) {
     // 失败时把控制台最后 25 行打出来（含 warning/info），便于判断是渲染空转还是脚本异常
     console.log("[smoke] 页面控制台（最后 25 行）：");
