@@ -190,6 +190,28 @@ try {
   });
   console.log(`[smoke] WebGPU adapter = ${adapter}`);
 
+  // 归因探针：藏掉画布再抓一张。若这一张是暗色底（#0b0e14 附近），说明白屏来自
+  // 画布内容本身；若仍然全白，则是页面/合成层的问题。Linux 软渲染下两者含义完全不同。
+  const hiddenShot = await page.evaluate(async () => {
+    const cv = document.getElementById("fake_star_system_canvas");
+    cv.style.display = "none";
+    return true;
+  });
+  if (hiddenShot) {
+    await page.waitForTimeout(150);
+    const noCanvas = meanColor(await page.screenshot());
+    saveShot("no-canvas.png", await page.screenshot());
+    console.log(
+      `[smoke] 藏掉画布后平均色 ${rgbText(noCanvas)}（预期接近 ${BG.join(",")}）`,
+    );
+    await page.evaluate(() => {
+      const cv = document.getElementById("fake_star_system_canvas");
+      cv.style.display = "";
+      // 藏/显会丢焦点，恢复时补回来，别污染后面的自动聚焦断言
+      cv.focus();
+    });
+  }
+
   // 2) 非背景像素
   const { ratio } = nonBackgroundRatio(first);
   console.log(
