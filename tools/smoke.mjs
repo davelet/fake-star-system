@@ -20,6 +20,8 @@
  */
 import { chromium } from "playwright";
 import { PNG } from "pngjs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 const url = process.argv[2] || "http://127.0.0.1:8123";
 const BG = [0x0b, 0x0e, 0x14]; // index.html 的 body 背景，也是未绘制区
@@ -70,6 +72,32 @@ function diffRatio(a, b) {
   return diff / total;
 }
 
+/** 平均 RGB —— 用来区分「全黑 / 全白 / 只有底色」这类整屏单色故障。 */
+function meanColor(buf) {
+  const png = PNG.sync.read(buf);
+  let r = 0,
+    g = 0,
+    b = 0,
+    n = 0;
+  for (let i = 0; i < png.data.length; i += 4) {
+    r += png.data[i];
+    g += png.data[i + 1];
+    b += png.data[i + 2];
+    n++;
+  }
+  return `rgb(${Math.round(r / n)},${Math.round(g / n)},${Math.round(b / n)})`;
+}
+
+/** 失败时把截图落盘（CI 用 SMOKE_ARTIFACT_DIR 指到 artifact 目录）。 */
+function saveShot(name, buf) {
+  const dir = process.env.SMOKE_ARTIFACT_DIR;
+  if (!dir) return;
+  mkdirSync(dir, { recursive: true });
+  const p = join(dir, name);
+  writeFileSync(p, buf);
+  console.log(`[smoke] 截图已保存 ${p}`);
+}
+
 const browser = await chromium.launch({
   headless: true,
   args: [
@@ -85,8 +113,10 @@ const browser = await chromium.launch({
 try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   const errors = [];
+  const logs = [];
   page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
   page.on("console", (m) => {
+    logs.push(`${m.type()}: ${m.text()}`);
     if (m.type() === "error") errors.push(`console.error: ${m.text()}`);
   });
 
@@ -115,10 +145,29 @@ try {
   // 等首帧真正画出来（首帧回调后 egui 还要提交一帧到 canvas）
   await page.waitForTimeout(1500);
   const first = await page.screenshot();
+  saveShot("first.png", first);
+
+  // 记录实际建出来的适配器：Linux + swiftshader 与 Windows 走的后端不同，
+  // 出整屏单色时第一时间要能判断是哪个 adapter。
+  const adapter = await page.evaluate(async () => {
+    try {
+      const a = await navigator.gpu?.requestAdapter();
+      if (!a) return "no-adapter";
+      const i = a.info || (await a.requestAdapterInfo?.()) || {};
+      return [i.vendor, i.architecture, i.device, i.description]
+        .filter(Boolean)
+        .join(" / ") || "(no info)";
+    } catch (e) {
+      return `err: ${e.message}`;
+    }
+  });
+  console.log(`[smoke] WebGPU adapter = ${adapter}`);
 
   // 2) 非背景像素
   const { ratio } = nonBackgroundRatio(first);
-  console.log(`[smoke] 非背景像素比例 ${(ratio * 100).toFixed(2)}%`);
+  console.log(
+    `[smoke] 非背景像素比例 ${(ratio * 100).toFixed(2)}%（平均色 ${meanColor(first)}，目标 ${BG.join(",")}）`,
+  );
   if (ratio < NON_BG_MIN) {
     fail(`画面几乎为空：非背景像素 ${(ratio * 100).toFixed(2)}% < ${NON_BG_MIN * 100}%`);
   }
@@ -137,8 +186,16 @@ try {
   }
   await page.waitForTimeout(600);
   const afterType = await page.screenshot();
+  saveShot("after-type.png", afterType);
   const changed = diffRatio(first, afterType);
-  console.log(`[smoke] 输入后画面变化率 ${(changed * 100).toFixed(2)}%`);
+  console.log(
+    `[smoke] 输入后画面变化率 ${(changed * 100).toFixed(2)}%（平均色 ${meanColor(afterType)}）`,
+  );
+  // 区分「渲染空转」与「渲染进程崩了」：能求值说明页面还活着
+  const alive = await page
+    .evaluate(() => !!document.getElementById("fake_star_system_canvas"))
+    .catch((e) => `dead: ${e.message.split("\n")[0]}`);
+  console.log(`[smoke] 页面存活检查 = ${alive}`);
   if (changed < DIFF_MIN) {
     fail(`输入无响应：画面变化 ${(changed * 100).toFixed(3)}% < ${DIFF_MIN * 100}%`);
   }
@@ -148,6 +205,10 @@ try {
 
   if (!process.exitCode) {
     console.log("[smoke] PASS 首帧 / 非空画面 / 自动聚焦 / 输入链路均正常");
+  } else if (logs.length) {
+    // 失败时把控制台最后 25 行打出来（含 warning/info），便于判断是渲染空转还是脚本异常
+    console.log("[smoke] 页面控制台（最后 25 行）：");
+    for (const l of logs.slice(-25)) console.log(`  ${l}`);
   }
 } catch (e) {
   fail(`异常：${e?.stack || e}`);

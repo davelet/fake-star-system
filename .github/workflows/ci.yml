@@ -192,7 +192,19 @@ jobs:
 
       - name: Run smoke
         # swiftshader flags 写在 tools/smoke.mjs 内（--enable-unsafe-webgpu --use-angle=swiftshader）
+        # SMOKE_ARTIFACT_DIR 让脚本把首帧/打字后的截图落盘，失败时随 artifact 回传
+        env:
+          SMOKE_ARTIFACT_DIR: ${{ runner.temp }}/smoke-artifacts
         run: node tools/smoke.mjs http://127.0.0.1:8123/fake-star-system/
+
+      - name: Upload smoke screenshots
+        # 只在失败时上传：整屏单色 / 空画面这类问题看截图比看日志快
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-failure
+          path: ${{ runner.temp }}/smoke-artifacts
+          if-no-files-found: warn
 
       - name: Stop server
         if: always()
