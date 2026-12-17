@@ -1,12 +1,13 @@
 # 进度快照
 
-> 更新：2026-12-16 · 未来规划见 [roadmap.md](roadmap.md)
+> 更新：2026-12-17 · 未来规划见 [roadmap.md](roadmap.md)
 > 本文件记录「走到哪了、下一步做什么」：每完成一个工作包更新一次状态表，不重复 roadmap 的细节。
 
 ## 当前版本
 
-- **v0.4.0**（2026-12-16 发布）：画质三档自适应（硬件探测 + 帧时治理）。GitHub Release 挂三平台二进制，发布时 154 项测试。
-- 活跃分支：`feat/a0-browser-foundation` —— 浏览器化 A0 地基 + A1 可用阶段（167 项测试）。
+- **v0.5.0**（2026-12-17）：浏览器化落地版——A0 地基 + A1 可用（含 GitHub Pages 上线）+ B2 Esc 分级 + D1 双平台 web 门禁，167 项测试。桌面行为与 v0.4.0 一致（Esc 仍直接关窗，`CollapsePanel` 只在 web 生效）。
+- 上一版 **v0.4.0**（2026-12-16）：画质三档自适应（硬件探测 + 帧时治理），154 项测试。
+- 线上：<https://davelet.github.io/fake-star-system/>（Pages 项目页 + GitHub Actions 构建，`/version.json` 可追溯 commit）。
 
 ## 工作包状态（对照 roadmap 第 3 节）
 
@@ -34,7 +35,7 @@
 
 | 编号 | 工作 | 状态 | 备注 |
 |---|---|---|---|
-| B2 | Esc 语义重定义 | ✅ | `esc_action(is_web, search_open, panel_open)` 纯函数分级：桌面恒 `Close`（kiosk 形态不退让），web 上先 `CollapsePanel`（进纯净地图）再 `ExitFullscreen`；搜索态一律 `None`（Esc 已由 `handle_type_search` 消费）。`web.rs::exit_fullscreen()` 仅在 `fullscreen_element()` 非空时调 `document.exitFullscreen()`、忽略 Promise 拒绝。2 项新测试：分级表 7 条断言 + 桌面 Esc 真的发出 `ViewportCommand::Close` 的端到端接线（两种面板态），搜索态复用既有用例。**手感记录**：`CollapsePanel` 是置 `clean_map=true`（面板、提示、比例尺、gizmo 一起藏，比「收起面板」更重，按 roadmap 定义）；未进浏览器全屏时第二级 `ExitFullscreen` 无副作用，顶层 Esc 表现为无响应（浏览器不允许脚本关窗）。字体子集重生成（1579 字符） |
+| B2 | Esc 语义重定义 | ✅ | `esc_action(is_web, search_open, panel_open)` 纯函数分级：桌面恒 `Close`（kiosk 形态不退让），web 上先 `CollapsePanel`（进纯净地图）再 `ExitFullscreen`；搜索态一律 `None`（Esc 已由 `handle_type_search` 消费）。`web.rs::exit_fullscreen()` 仅在 `fullscreen_element()` 非空时调 `document.exitFullscreen()`、忽略 Promise 拒绝。2 项新测试：分级表 7 条断言 + 桌面 Esc 真的发出 `ViewportCommand::Close` 的端到端接线（两种面板态），搜索态复用既有用例。**手感记录**：`CollapsePanel` 是置 `clean_map=true`（面板、提示、比例尺、gizmo 一起藏，比「收起面板」更重，按 roadmap 定义）；未进浏览器全屏时第二级 `ExitFullscreen` 无副作用，顶层 Esc 表现为无响应（浏览器不允许脚本关窗）。**2026-12-17 确认保留该手感**，roadmap B2 措辞已对齐为「进纯净地图 → 退出全屏」。字体子集重生成（1579 字符） |
 | D1 | CI 双目标门禁 | ✅ | `ci.yml` 新增 `web-build`（trunk build --release + shim + gzip 体积抽查 ≤ 4 MB）、`web-smoke`（Linux 结构断言）与 `web-smoke-pixels`（Windows 像素断言），覆盖 `tools/smoke.mjs` 的首帧/非空像素/画布自动聚焦/输入链路，且**按项目页子路径形状**跑（dist 拷到 `site/fake-star-system/` 再起服务器，冒烟前逐个确认 wasm/js 200）。像素断言只在 Windows 上判（Linux + SwiftShader 的画布呈现不可信，见坑位），Linux 侧以 `SMOKE_STRUCTURAL_ONLY=1` 只验首帧回调 / 自动聚焦 / 输入不崩 / 无报错；两平台合起来既不丢像素验证、又不被环境差异卡住部署。`build`/`release` 的 `needs` 挂上全部三个 web 门禁，兑现「打 tag 前门禁已绿」（`deploy-pages` 只挂 web 门禁，避免站点被平台二进制构建拖住）。wasm-opt 走 shim：`XDG_CACHE_HOME` 固定 trunk 工具缓存根，shim 经 `WASM_OPT_NODE_SCRIPT` 指向 Node 版 binaryen 132（A0.8 已验证与 wasm-bindgen 0.2.130 组合可用），`chmod +x` 命中 trunk `is_executable` 跳过下载。`web-build` 按 trunk 版本缓存 `~/.cargo/bin/trunk`（源码编译一次后复用），并显式 `setup-node@v4`(22) 因为同一 job 要跑 `npm install binaryen`。冒烟先单浏览器，三浏览器留 A3.2 |
 
 ## 跨期坑位记录
@@ -53,10 +54,11 @@
 
 ## 下一步（按 roadmap 顺序）
 
-1. A1.4 静态托管上线（Cloudflare Pages / GitHub Pages + 自定义域 + 缓存头 + 一键回滚；需账号配合）—— 部署配置已备好，实际域名/账号需用户操作
-2. A1.4 后视情况进 A2（深链/截图/触控）或 D2 发布同版（web 输出 `/version.json`）
+1. Q1 剩余：B1 常驻搜索框（浏览器隐形输入框对中文 IME 不友好）、B3 键盘可达性（Tab 焦点环 / 方向键巡览）、D3 测试 167 → 200+
+2. A1.4 收尾：自定义域、缓存头（要长缓存走 Cloudflare Pages 方案，Pages 不读 `_headers`）、回滚演练（手册写「重跑上个 tag 的 run」，未实战）、Firefox / Safari 实机各过一遍（现只 Chromium 的 Linux + Windows 两条路）
+3. A1.4 后进 A2（深链 / 截图导出 / 分享卡 / 触控 / 移动画质档）
 
-## 已备交付但未上线
+## 已备交付且已上线
 
-- `A1.4` 的部署资源：`.github/workflows/ci.yml` 里的 `deploy-pages` job（GitHub Pages，推 tag 后部署 dist）、`tools/prepare-deploy.mjs`（version.json + `_headers`）、`docs/web-deploy.md`（部署/回滚手册 + 本地预检）。等用户提供账号/域名后按手册上线。
-- `D1` 的 web 门禁已写入 `.github/workflows/ci.yml`，需 push 后在 GitHub Actions 实跑确认 Linux 结构断言与 Windows 像素断言两侧都稳定（本机 Windows 侧已两模式验证）。
+- `A1.4`：GitHub Pages 站点 <https://davelet.github.io/fake-star-system/> 已发布（`deploy-pages` job，推 `v*` tag 或 `workflow_dispatch` 手动触发）；`tools/prepare-deploy.mjs` 产出 `/version.json`（version + commit + wasm/js 字节数）；`docs/web-deploy.md` 含方案 A/B、自定义域与回滚。
+- `D1`：web 双平台门禁已在 Actions 实跑通过（Linux 结构断言 + Windows 像素断言 + wasm 构建 + 质量门），`build`/`release`/`deploy-pages` 的 `needs` 均挂齐。
