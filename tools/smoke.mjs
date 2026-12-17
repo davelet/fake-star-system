@@ -110,7 +110,8 @@ const browser = await chromium.launch({
     "--use-angle=swiftshader",
     "--use-gl=angle",
     "--enable-features=Vulkan",
-    "--disable-vulkan-surface",
+    // 注：早先用过 --disable-vulkan-surface，怀疑它让 Linux 上呈现出来的画布整块变白，
+    // 故去掉；有头 + Xvfb 下让 Dawn 走正常呈现路径。
     // Linux headless 上 page.screenshot 会把 GPU 合成的画布抓成整页纯白
     // （实测 rgb(255,255,255)、页面存活、无报错）。软件合成让画布走 CPU 光栅化，
     // 截图才拿得到真实像素；WebGPU 仍在 GPU 进程里跑，不影响被验证的渲染路径。
