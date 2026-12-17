@@ -51,12 +51,13 @@
 - **部署子路径（GitHub Pages 项目页）**：trunk 默认把 `{base}` 填成 `/`，loader 若拼 `'{base}{wasm}'` 会请求 `/xxx.wasm`——项目页在 `/<repo>/` 下，直接 404、进度卡在下载阶段。现改为 `new URL('{wasm}', document.baseURI)` / `new URL('{js}', document.baseURI)` 相对解析，根路径、`/<repo>/`、Cloudflare Pages 通用；**不要再改回拼 `{base}`**。本地验法：把 dist 拷到 `preview/<repo>/`、`python -m http.server` 起在 `preview/`，访问 `/<repo>/` 即可（见 `docs/web-deploy.md` 的「本地预检」）。
 - **首屏两个超时**：wasm 下载走 `AbortSignal.timeout(60 s)`（抓网络挂起）；启动看门狗从 `data` 阶段（wasm 已下载、glue 即将实例化）起算 30 s，覆盖「GPU 设备初始化卡住」与「首帧卡住」两段——只在 `frame` 阶段起算的话，eframe 在 creator 之前挂死会把用户永远停在 75%。两者都落到失败态 + 重试。
 - **Linux + SwiftShader 的画布是纯白（未解决，已隔离）**：ubuntu-latest 的 Chromium + swiftshader 上，页面与截图管线都正常（纯红探针 `rgb(255,0,0)`、藏掉画布后平均色 `rgb(11,14,20)` 即 `#0b0e14` 底色、页面无 pageerror），但**有画布时整页 `rgb(255,255,255)`、PNG 仅 616 字节**——即 WebGPU 画布内容在该后端呈现为白。已试并排除：`createImageBitmap(canvas)` 页内读回（本地实测恒为 `rgb(0,0,0)`，Chromium 不把 WebGPU 画布内容暴露给 2D 拷贝）、`--disable-gpu-compositing` + `--enable-unsafe-swiftshader`、`--disable-vulkan-surface`、Xvfb 有头窗口、favicon 404。**结论：不是截图/钩子问题，是渲染呈现差异**（同 adapter 指纹 `google / swiftshader` 在 Windows 上正常：非背景 14.3–14.7%、打字变化 5.4–5.8%）。故像素断言放 Windows runner（`web-smoke-pixels`），Linux 侧降为结构断言；真因（wgpu 30 / Dawn-SwiftShader-Vulkan）待查，查到后再把像素断言收回 Linux。
+- **deploy-pages 的产物列表竞态**（2026-12-17）：`upload-artifact` finalize 后立即跑 `deploy-pages`，它查「本 run 的 artifacts 列表」可能拿到 0 个（`Found 0 artifact(s)` 直接失败，实测 4 次撞 1 次）——秒级最终一致窗口。`web-rollback.yml` 在 upload 与 deploy 之间 `sleep 10` 规避（仍在回滚 ≤1 分钟内）；`ci.yml` 的 deploy-pages 同结构暂未撞过，若哪天撞了同样加等待。
+- **Playwright 各引擎的 WebGPU 差异**（2026-12-17）：firefox-1586 **无头下 `requestAdapter()` 恒 null**（`dom.webgpu.enabled`/`webgpu.force-enabled` 都救不回），有头（`SMOKE_HEADED=1`）正常出 adapter 与画面；webkit-2405 构建**没有 `navigator.gpu`**，只能验 `no-webgpu` 兜底（用 `SMOKE_EXPECT_FALLBACK=1`）。npm 装 playwright 浏览器：`PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.npmmirror.com/binaries/playwright` 比直连微软 CDN 快约 10 倍（本机实测 640 KB/s vs 40 KB/s）。
 
 ## 下一步（按 roadmap 顺序）
 
-1. Q1 剩余：B3 键盘可达性（Tab 焦点环 / 方向键巡览）、D3 测试 167 → 200+
-2. A1.4 收尾：自定义域、缓存头（要长缓存走 Cloudflare Pages 方案，Pages 不读 `_headers`）、回滚演练（手册写「重跑上个 tag 的 run」，未实战）、Firefox / Safari 实机各过一遍（现只 Chromium 的 Linux + Windows 两条路）
-3. A1.4 后进 A2（深链 / 截图导出 / 分享卡 / 触控 / 移动画质档）
+1. D3 测试增长：167 → 200+（web 相关逻辑抽纯函数做 native 单测：时间参数化、深链解析、`dpr_cap` clamp、字体注册）
+2. A2 系列（前置 A0.4 / A0.8 已解锁）：A2.1 深链、A2.2 截图导出、分享卡、触控、移动画质档
 
 ## 已决定不做
 
@@ -65,5 +66,5 @@
 
 ## 已备交付且已上线
 
-- `A1.4`：GitHub Pages 站点 <https://davelet.github.io/fake-star-system/> 已发布（`deploy-pages` job，推 `v*` tag 或 `workflow_dispatch` 手动触发）；`tools/prepare-deploy.mjs` 产出 `/version.json`（version + commit + wasm/js 字节数）；`docs/web-deploy.md` 含方案 A/B、自定义域与回滚。
+- `A1.4`（2026-12-17 收尾完成）：GitHub Pages 站点 <https://davelet.github.io/fake-star-system/> 已发布（`deploy-pages` job，推 `v*` tag 或 `workflow_dispatch` 手动触发）；`tools/prepare-deploy.mjs` 产出 `/version.json`（version + commit + wasm/js 字节数）；`docs/web-deploy.md` 含方案 A/B、自定义域与回滚。**收尾三项**：①**回滚演练通过**——新增 `web-rollback.yml`（从历史 run 的 `web-dist` 产物直接重部署，`tag` 或 `run_id` 两种寻址，不重构建），演练「master 预览态 → 回滚 v0.5.0」dispatch→线上翻转 **33 s**（run 50029040857），≤1 分钟验收线内；②**三浏览器过测**——Chromium 走 CI（Linux 结构 + Windows 像素）；Firefox（playwright firefox-1586，有头）对线上站全量 PASS：非背景 12.97%、打字变化 9.60%、自动聚焦、无报错（证据 `docs/evidence/a14-firefox/`）；WebKit（Safari 引擎近似）无 `navigator.gpu`，验的是 `no-webgpu` 兜底页干净落地、无报错（证据 `docs/evidence/a14-webkit/`）。**真 Safari 26 本机（Windows）无法验证**，待 macOS 实机过一眼——已知差异面只有 WebGPU 可用性，不支持时的路径已被三态兜底覆盖；③**缓存决策**——保留 GitHub Pages（hash 文件名已保缓存正确性，`immutable` 长缓存属性能优化，留 Cloudflare 可选方案），自定义域无需求跳过。
 - `D1`：web 双平台门禁已在 Actions 实跑通过（Linux 结构断言 + Windows 像素断言 + wasm 构建 + 质量门），`build`/`release`/`deploy-pages` 的 `needs` 均挂齐。

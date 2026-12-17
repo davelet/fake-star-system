@@ -95,7 +95,7 @@ Cloudflare Pages 原生支持 `_headers`，是 A1.4 的完整形态。二选一�
 - 或 `run_id` 直接指定任意一次带 `web-dist` 产物的 run（含分支预览）；
 - 部署后 `version.json` 的 `version`/`commit` 如实反映被部署的那个版本（`built_at` 是回滚动作的时间）。
 
-产物保留期（GitHub 默认 90 天）内任意版本都走这条快路，实测全程 ~1 分钟（演练记录见 `docs/progress.md`）。超期则走兜底：**重跑该 tag 的整条 run** 重新构建（Actions → 选旧 run → Re-run all jobs），耗时与正常发版相同（十来分钟），仅作快路失效后的备用。
+产物保留期（GitHub 默认 90 天）内任意版本都走这条快路，实测 dispatch→线上翻转 **33 秒**（2026-12-17 演练：master 预览态 → 回滚 v0.5.0，记录见 `docs/progress.md`），满足 ≤1 分钟验收线。超期则走兜底：**重跑该 tag 的整条 run** 重新构建（Actions → 选旧 run → Re-run all jobs），耗时与正常发版相同（十来分钟），仅作快路失效后的备用。
 
 > 旧版手册写的「Deployments 页面点 Redeploy」不作为正式路径——Pages 部署在 UI 上没有可靠的单条重部署入口，`web-rollback.yml` 才是可复现的操作面。
 
