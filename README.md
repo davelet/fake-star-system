@@ -110,7 +110,7 @@ The camera is an orbit camera around a movable look-at point. You can rotate, pa
 | 3D gizmo | Hover the lower-right axis widget to read world coordinates; click an axis to move the look-at point, click its centre to return to the Sun |
 | Type-to-search | Type letters anywhere; Enter/Space to jump, arrows to change selection, Esc to cancel |
 | Clean map | `Tab` toggles a distraction-free view: every panel, hint, scale bar and gizmo disappears, while object and zone labels stay so you can still identify what you are looking at. Camera controls (drag, wheel, arrow keys, `+`/`-`, `0`) still work; press `Tab` again to restore the interface |
-| Exit | `Esc`, or the **关闭 (Esc)** button |
+| Exit | `Esc`, or the **关闭 (Esc)** button. On desktop this always closes the kiosk window; in the browser (where a script cannot close a tab) `Esc` is tiered instead — first press collapses the panels into the clean-map view, the next exits browser fullscreen (roadmap B2) |
 
 A two-second opening camera move pushes in from the eight-planet overview to the inner solar system. Any drag, zoom or preset click interrupts it immediately.
 
@@ -219,9 +219,9 @@ cargo clippy --all-targets
 cargo test
 ```
 
-All three pass on the current tree (165 tests). Note that local clippy version matters: a lint added in Rust 1.100 flagged an older `chunks_exact_mut` call that Rust 1.97 accepted, so it is worth checking with a toolchain close to CI before tagging.
+All three pass on the current tree (167 tests). Note that local clippy version matters: a lint added in Rust 1.100 flagged an older `chunks_exact_mut` call that Rust 1.97 accepted, so it is worth checking with a toolchain close to CI before tagging.
 
-GitHub Actions (`.github/workflows/ci.yml`) runs the quality gate (fmt / clippy / test plus a wasm32 `cargo check`) on every branch push and pull request. A `v*` tag additionally builds release binaries for Windows x64, Linux x64 and macOS ARM64, uploads them as artifacts, then creates a GitHub Release and attaches all three binaries. A release is therefore produced by:
+GitHub Actions (`.github/workflows/ci.yml`) runs the quality gate (fmt / clippy / test plus a wasm32 `cargo check`) on every branch push and pull request, followed by a `trunk build --release` (wasm bundle, size check) and a Playwright Chromium smoke test served under a repo sub-path (first frame, non-empty pixels, canvas auto-focus, input path). A `v*` tag additionally builds release binaries for Windows x64, Linux x64 and macOS ARM64, uploads them as artifacts, creates a GitHub Release and attaches the three binaries, and deploys the web bundle to GitHub Pages. The release jobs depend on every gate, so a red gate never produces a release; the Pages deploy depends only on the two web gates, so one broken platform build cannot block the site. Web deployment and rollback are documented in [docs/web-deploy.md](docs/web-deploy.md). A release is therefore produced by:
 
 ```bash
 git tag v0.4.0

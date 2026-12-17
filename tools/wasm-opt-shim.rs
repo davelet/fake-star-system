@@ -12,7 +12,8 @@
 //      （当前 trunk 0.22.2 期望 version_131；缓存版本号用
 //       strings trunk.exe | grep -oE "version_[0-9]+" 查）
 //
-// node 脚本定位顺序：环境变量 WASM_OPT_NODE_SCRIPT > 本文件相对路径 > 手写路径。
+// node 脚本定位顺序：环境变量 WASM_OPT_NODE_SCRIPT > 相对本文件的 tools/.cache 路径。
+// （不再内置任何本机绝对路径：trunk 从项目外 cwd 调用时请设环境变量。）
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -32,13 +33,8 @@ fn find_script() -> Option<PathBuf> {
     if local.exists() {
         return Some(local);
     }
-    // 兜底：本机绝对路径（trunk 从非项目 cwd 调用时）
-    let abs = PathBuf::from(
-        r"E:\development-programs\rust\fake-star-system\tools\.cache\npm-bin\node_modules\binaryen\bin\wasm-opt",
-    );
-    if abs.exists() {
-        return Some(abs);
-    }
+    // 兜底不内置本机绝对路径：trunk 从项目外 cwd 调用时用环境变量
+    // WASM_OPT_NODE_SCRIPT 指定脚本（CI 与本机都是这么配的）。
     None
 }
 

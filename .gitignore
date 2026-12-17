@@ -1,7 +1,11 @@
 /target
 /dist
+# 本地子路径预检（docs/web-deploy.md「本地预检」）：把 dist 拷到 preview/<repo>/ 起静态服务器
+/preview/
 # 字体子集工具的缓存（8.3 MB 源字体 / npm binaryen / wasm-opt shim），不入库
 /tools/.cache/
+# CI/本地冒烟与部署脚本的 npm 依赖（playwright / pngjs / binaryen），不入库
+/node_modules/
 /.workbuddy/
 # 审查/笔记类工具的导出文件，不进仓库
 *.miora

@@ -5,7 +5,7 @@
 
 use eframe::egui::{self, Context, FullOutput, Pos2, RawInput, Rect, Vec2};
 
-use crate::app::SolarApp;
+use crate::app::{EscAction, SolarApp, esc_action};
 use crate::camera::{self, Camera};
 use crate::draw::{self, Scene};
 use crate::linalg::Vec3;
@@ -2790,6 +2790,58 @@ fn type_search_esc_cancels_without_closing() {
             .any(|c| matches!(c, egui::ViewportCommand::Close))
     });
     assert!(!closed, "搜索中的 Esc 不能关闭窗口");
+}
+
+/// B2：Esc 分级——桌面恒退出（形态不退让），web 上收面板 → 退全屏，搜索态一律不响应。
+#[test]
+fn b2_esc_tiers_by_platform_and_state() {
+    // 桌面：三种面板状态都直接 Close，不能被 web 分级带偏
+    assert_eq!(esc_action(false, false, true), Some(EscAction::Close));
+    assert_eq!(esc_action(false, false, false), Some(EscAction::Close));
+    // web：面板开着先收面板，收尽再退全屏
+    assert_eq!(
+        esc_action(true, false, true),
+        Some(EscAction::CollapsePanel)
+    );
+    assert_eq!(
+        esc_action(true, false, false),
+        Some(EscAction::ExitFullscreen)
+    );
+    // 搜索态：两端都不处理（Esc 已被 handle_type_search 消费）
+    assert_eq!(esc_action(false, true, true), None);
+    assert_eq!(esc_action(true, true, false), None);
+}
+
+/// B2 接线：桌面按 Esc 真的发出 Close —— 走完整「输入 → tick → FullOutput」，
+/// 能抓住纯函数测试看不见的错（调用点参数传反、忘了 send_viewport_cmd）。
+///
+/// 面板在（clean_map=false）与纯净地图（clean_map=true，等价面板已收）两种状态都验：
+/// web 的分级不能污染桌面形态。
+#[test]
+fn b2_desktop_esc_emits_close_in_both_panel_states() {
+    for clean_before in [false, true] {
+        let ctx = Context::default();
+        let mut app = SolarApp::new_headless();
+        settle(&ctx, &mut app);
+        if clean_before {
+            // Tab 进纯净地图：等价于「面板已收尽」
+            frame_events(&ctx, &mut app, 3.0, vec![key_event(egui::Key::Tab, false)]);
+            assert!(app.clean_map(), "Tab 应进入纯净地图");
+        }
+
+        let out = frame_events(
+            &ctx,
+            &mut app,
+            3.1,
+            vec![key_event(egui::Key::Escape, false)],
+        );
+        let closed = out.viewport_output.values().any(|v| {
+            v.commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Close))
+        });
+        assert!(closed, "桌面 Esc 应发 Close（clean_map={clean_before}）");
+    }
 }
 
 /// 长按会连发 Text：查询不能被灌成 "mmmm"。

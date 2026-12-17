@@ -1,0 +1,156 @@
+/**
+ * D1 web 冒烟：Playwright Chromium + swiftshader 跑一遍首帧与输入链路。
+ *
+ * 用法：node tools/smoke.mjs <url>
+ *   <url> 默认 http://127.0.0.1:8123（需先起静态服务器，如 python3 -m http.server）
+ *
+ * 前置依赖（CI 与本地一致）：
+ *   npm i playwright pngjs
+ *   npx playwright install chromium        # CI 加 --with-deps 装系统库
+ *
+ * 断言（roadmap A3.2 的 Chromium 子集，D1 先立单浏览器门禁）：
+ *   1. 首帧完成：#loading 被隐藏，且 #fallback 未显示（没崩、没落 no-webgpu / adapter-failed）
+ *   2. 画面非空：截图里非背景色（#0b0e14）像素 > 5%——证明 WebGPU 真出了画面
+ *   3. 键盘可达：首帧后画布已自动获得焦点（tabindex="0" + fssLoading("done") 里 focus()），
+ *      不需要用户先点一下画布；随后连打字符，画面应变化且无 pageerror / console error
+ *      （纯 canvas 应用 UI 全由 egui 绘制、DOM 查不到标签，用截图差异作代理；
+ *        "跳转后出现目标标签" 的精确断言留到 A3.2 的多浏览器冒烟）
+ *
+ * 退出码：全过 0，任一失败 1。失败信息打到 stderr，CI 日志可直接定位。
+ */
+import { chromium } from "playwright";
+import { PNG } from "pngjs";
+
+const url = process.argv[2] || "http://127.0.0.1:8123";
+const BG = [0x0b, 0x0e, 0x14]; // index.html 的 body 背景，也是未绘制区
+const NON_BG_MIN = 0.05; // 非背景像素比例下限
+const DIFF_MIN = 0.001; // 打字前后画面变化率下限（0.1% 像素）
+
+const fail = (msg) => {
+  console.error(`[smoke] FAIL: ${msg}`);
+  process.exitCode = 1;
+};
+
+/** 统计 PNG 中非背景像素比例；返回 { ratio, pixels }。 */
+function nonBackgroundRatio(buf) {
+  const png = PNG.sync.read(buf);
+  let nonBg = 0;
+  const total = png.width * png.height;
+  for (let i = 0; i < png.data.length; i += 4) {
+    const r = png.data[i],
+      g = png.data[i + 1],
+      b = png.data[i + 2];
+    if (
+      Math.abs(r - BG[0]) > 8 ||
+      Math.abs(g - BG[1]) > 8 ||
+      Math.abs(b - BG[2]) > 8
+    ) {
+      nonBg++;
+    }
+  }
+  return { ratio: nonBg / total, total };
+}
+
+/** 两张 PNG 之间发生变化的像素比例。 */
+function diffRatio(a, b) {
+  const pa = PNG.sync.read(a),
+    pb = PNG.sync.read(b);
+  if (pa.width !== pb.width || pa.height !== pb.height) return 1;
+  let diff = 0;
+  const total = pa.width * pa.height;
+  for (let i = 0; i < pa.data.length; i += 4) {
+    if (
+      Math.abs(pa.data[i] - pb.data[i]) > 8 ||
+      Math.abs(pa.data[i + 1] - pb.data[i + 1]) > 8 ||
+      Math.abs(pa.data[i + 2] - pb.data[i + 2]) > 8
+    ) {
+      diff++;
+    }
+  }
+  return diff / total;
+}
+
+const browser = await chromium.launch({
+  headless: true,
+  args: [
+    "--enable-unsafe-webgpu",
+    "--use-angle=swiftshader",
+    "--use-gl=angle",
+    "--enable-features=Vulkan",
+    "--disable-vulkan-surface",
+    "--no-sandbox",
+  ],
+});
+
+try {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+  page.on("console", (m) => {
+    if (m.type() === "error") errors.push(`console.error: ${m.text()}`);
+  });
+
+  await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 });
+
+  // 1) 首帧完成：loading 隐藏 = web.rs on_first_frame 已收尾；fallback 不能显示
+  //    签名是 (pageFunction, arg?, options?)——arg 位必须显式给 null，否则
+  //    { timeout } 被当成 arg、退化成默认 30 s（Linux + swiftshader 首帧偏慢会 flaky）。
+  await page.waitForFunction(
+    () => document.getElementById("loading")?.hidden === true,
+    null,
+    { timeout: 60_000 },
+  );
+  const state = await page.evaluate(() => {
+    const fb = document.getElementById("fallback");
+    const shown = fb && !fb.hidden;
+    const block = shown
+      ? fb.querySelector("[data-fb]:not([hidden])")?.getAttribute("data-fb")
+      : null;
+    return { fallbackShown: !!shown, block };
+  });
+  if (state.fallbackShown) {
+    fail(`页面落到兜底态（${state.block || "未知"}）——WebGPU 未就绪或崩溃`);
+  }
+
+  // 等首帧真正画出来（首帧回调后 egui 还要提交一帧到 canvas）
+  await page.waitForTimeout(1500);
+  const first = await page.screenshot();
+
+  // 2) 非背景像素
+  const { ratio } = nonBackgroundRatio(first);
+  console.log(`[smoke] 非背景像素比例 ${(ratio * 100).toFixed(2)}%`);
+  if (ratio < NON_BG_MIN) {
+    fail(`画面几乎为空：非背景像素 ${(ratio * 100).toFixed(2)}% < ${NON_BG_MIN * 100}%`);
+  }
+
+  // 3) 键盘可达：不手动 focus，画布应已在 done 阶段拿到焦点（防 tabindex / focus 回归）
+  const active = await page.evaluate(() => document.activeElement?.id || "");
+  console.log(`[smoke] 首帧后 activeElement = ${active || "(null)"}`);
+  if (active !== "fake_star_system_canvas") {
+    fail(`画布未自动获得焦点（activeElement=${active || "null"}）——tabindex / focus 回归`);
+  }
+
+  // 4) 输入链路：连打 3 字符，画面应变化、且无脚本错误
+  for (const c of ["m", "a", "r"]) {
+    await page.keyboard.type(c);
+    await page.waitForTimeout(120);
+  }
+  await page.waitForTimeout(600);
+  const afterType = await page.screenshot();
+  const changed = diffRatio(first, afterType);
+  console.log(`[smoke] 输入后画面变化率 ${(changed * 100).toFixed(2)}%`);
+  if (changed < DIFF_MIN) {
+    fail(`输入无响应：画面变化 ${(changed * 100).toFixed(3)}% < ${DIFF_MIN * 100}%`);
+  }
+  if (errors.length) {
+    fail(`页面报错：\n  ${errors.join("\n  ")}`);
+  }
+
+  if (!process.exitCode) {
+    console.log("[smoke] PASS 首帧 / 非空画面 / 自动聚焦 / 输入链路均正常");
+  }
+} catch (e) {
+  fail(`异常：${e?.stack || e}`);
+} finally {
+  await browser.close();
+}

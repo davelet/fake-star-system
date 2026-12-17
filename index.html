@@ -29,7 +29,8 @@
   <link data-trunk rel="rust" href="Cargo.toml" data-target-name="fake_star_system" data-wasm-opt="z" />
 </head>
 <body>
-  <canvas id="fake_star_system_canvas"></canvas>
+  <!-- tabindex：让画布可聚焦，键盘（打字搜索 / Esc 分级）无需先点一下画布 -->
+  <canvas id="fake_star_system_canvas" tabindex="0"></canvas>
   <!-- A1.3 首屏分阶段 loading：wasm 下载 → 数据解析 → 首帧；失败可重试 -->
   <div id="loading">
     <h1>fake star system</h1>
@@ -88,10 +89,16 @@
       frame: "正在渲染首帧…",
       done: "即将进入场景…"
     };
+    // A1.4 启动看门狗：从进入 data 阶段（wasm 已下载、glue 即将实例化）起算，
+    // 覆盖「GPU 设备初始化卡住」与「首帧卡住」两段——只在 frame 阶段起算的话，
+    // eframe 在 creator 之前挂死会把用户永远停在 75%。30 s 后转失败态，复用「重试」。
+    var frameTimer = 0;
     window.fssLoading = function (stage, pct, errMsg) {
       var loading = document.getElementById("loading");
       if (loading.hidden) return;
       if (stage === "fail") {
+        clearTimeout(frameTimer);
+        frameTimer = 0;
         document.getElementById("loading-fill").style.width = "100%";
         document.getElementById("loading-fill").style.background = "#c05656";
         document.getElementById("loading-text").textContent = "加载失败";
@@ -101,8 +108,22 @@
         return;
       }
       if (stage === "done") {
+        clearTimeout(frameTimer);
+        frameTimer = 0;
         loading.hidden = true;
+        // 首帧后把焦点交给画布：键盘输入（打字搜索、Esc 分级）开箱可用
+        var canvas = document.getElementById("fake_star_system_canvas");
+        if (canvas) canvas.focus();
         return;
+      }
+      if ((stage === "data" || stage === "frame") && !frameTimer) {
+        frameTimer = setTimeout(function () {
+          window.fssLoading(
+            "fail",
+            0,
+            "启动超时（30 秒）——GPU 初始化或首帧卡住，可能需要刷新或换浏览器"
+          );
+        }, 30000);
       }
       var text = STAGE_TEXT[stage] || "正在加载…";
       if (stage === "wasm" && pct > 0 && pct < 100) {

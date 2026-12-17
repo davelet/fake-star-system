@@ -46,11 +46,164 @@ jobs:
           rustup target add --toolchain stable wasm32-unknown-unknown
           cargo +stable check --target wasm32-unknown-unknown
 
+  # D1 门禁 1/2：trunk build（wasm 打包）。分支 push / PR 均跑，tag 也跑（release 产物同源）。
+  # wasm-opt 走本地 shim（与开发机同款 Node 版 binaryen 132，避开版本坑）：
+  #   trunk 0.22.2 从 XDG_CACHE_HOME/trunk 找工具；把 shim 放到
+  #   wasm-opt-version_131/bin/wasm-opt 并 chmod +x，is_executable 命中即跳过下载。
+  #   shim 经 WASM_OPT_NODE_SCRIPT 环境变量定位 Node 版 wasm-opt，不依赖硬编码路径。
+  web-build:
+    name: trunk build (wasm)
+    runs-on: ubuntu-latest
+    needs: quality
+    env:
+      # 覆盖本机专用的 windows-gnu pin：CI 是 Linux，trunk 内部调 cargo 时也得用官方 stable，
+      # 否则读到 rust-toolchain.toml 的 windows-gnu 会找不到工具链。
+      RUSTUP_TOOLCHAIN: stable
+      # 注意：XDG_CACHE_HOME 不能写在 job 级 env —— runner 上下文在 job env 不可用
+      # （GitHub 会判「workflow file issue」、整个 run 0 job 直接红）。它挂在下面
+      # 「Build wasm-opt shim」与「trunk build」两个 step 的 env 上。
+      WASM_OPT_VERSION: version_131
+      BINARYEN_VERSION: "132.0.0"
+      TRUNK_VERSION: "0.22.2"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable + wasm32
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add --toolchain stable wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache trunk binary
+        # trunk 走源码编译要几分钟，而 Swatinem/rust-cache 只缓存 target/ 与 registry、
+        # 不含 ~/.cargo/bin。按版本号缓存已编译好的 trunk，版本一变自动重装。
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/trunk
+          key: trunk-${{ runner.os }}-${{ env.TRUNK_VERSION }}
+
+      - name: Install trunk
+        # 钉版本：trunk 按内部版本号找 wasm-opt 缓存目录（0.22.2 = version_131），
+        # 升级会改目录名使 shim 静默失效，故锁死版本。
+        run: |
+          if [ -x "$HOME/.cargo/bin/trunk" ]; then
+            have=$("$HOME/.cargo/bin/trunk" --version | awk '{print $2}')
+            if [ "$have" = "$TRUNK_VERSION" ]; then
+              echo "cache hit: trunk $have"; exit 0
+            fi
+          fi
+          cargo +stable install trunk --version "$TRUNK_VERSION" --locked
+
+      - uses: actions/setup-node@v4
+        with:
+          # 显式钉 Node：下面的 binaryen 与 shim 都靠 node，不依赖 runner 预装版本
+          node-version: "22"
+
+      - name: Install Node binaryen (wasm-opt)
+        run: |
+          npm install --no-save binaryen@${{ env.BINARYEN_VERSION }}
+          echo "WASM_OPT_NODE_SCRIPT=$PWD/node_modules/binaryen/bin/wasm-opt" >> "$GITHUB_ENV"
+
+      - name: Build wasm-opt shim into trunk cache
+        # 复用 tools/wasm-opt-shim.rs：转发参数给 Node 版 wasm-opt（已由 A0.8 验证与
+        # wasm-bindgen 0.2.130 组合可用）。chmod +x 让 trunk 的 is_executable 命中、跳过下载。
+        # XDG_CACHE_HOME 固定 trunk 工具缓存根（ProjectDirs "dev/trunkrs/trunk" 在 Linux
+        # 取 $XDG_CACHE_HOME/trunk）；只能挂 step 级 env，runner 上下文在 job env 不可用。
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/trunk-cache
+        run: |
+          mkdir -p "$XDG_CACHE_HOME/trunk/wasm-opt-${{ env.WASM_OPT_VERSION }}/bin"
+          rustc -O tools/wasm-opt-shim.rs \
+            -o "$XDG_CACHE_HOME/trunk/wasm-opt-${{ env.WASM_OPT_VERSION }}/bin/wasm-opt"
+          chmod +x "$XDG_CACHE_HOME/trunk/wasm-opt-${{ env.WASM_OPT_VERSION }}/bin/wasm-opt"
+          "$XDG_CACHE_HOME/trunk/wasm-opt-${{ env.WASM_OPT_VERSION }}/bin/wasm-opt" --version
+
+      - name: trunk build --release
+        # wasm-bindgen 0.2.130 由 trunk 自动下载（CI 访问 GitHub release 不受本机代理问题影响）
+        # XDG_CACHE_HOME 必须与上一步 shim 落盘的位置一致，否则 trunk 找不到 wasm-opt。
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/trunk-cache
+        run: trunk build --release
+
+      - name: Verify dist + report gzip size
+        # A0.8 体积门禁的 CI 侧抽查：首包（wasm+js+html）各自 gzip 之和 ≤ 4 MB
+        run: |
+          test -f dist/index.html
+          total=0
+          for f in dist/*.wasm dist/*.js dist/index.html; do
+            test -f "$f" || { echo "缺产物 $f"; exit 1; }
+            n=$(gzip -9 -c "$f" | wc -c)
+            echo "  $(basename "$f"): $n bytes gzip"
+            total=$((total + n))
+          done
+          echo "dist gzip total: $total bytes"
+          test "$total" -le 4194304 || { echo "首包超 4 MB"; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: dist/
+          if-no-files-found: error
+
+  # D1 门禁 2/2：Playwright Chromium 冒烟（swiftshader 软件渲染 WebGPU）。
+  # 三浏览器（Firefox/WebKit）留到 A3.2；这里先立住单浏览器门禁、降低 flaky 风险。
+  web-smoke:
+    name: web smoke (chromium)
+    runs-on: ubuntu-latest
+    needs: web-build
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: dist/
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install deps + Chromium
+        run: |
+          npm install --no-save playwright pngjs
+          npx playwright install --with-deps chromium
+
+      - name: Serve dist under a sub-path
+        # 按 GitHub Pages 项目页的形状（/<repo>/）起服务：wasm/js 的 URL 一旦退回绝对根路径
+        # 就会 404，冒烟立刻红（在域根下跑冒烟测不出这类回归）。
+        # 记录 PID 供清理；curl 逐个确认 wasm/js 在子路径下可取。
+        run: |
+          mkdir -p "$RUNNER_TEMP/site/fake-star-system"
+          cp -r dist/. "$RUNNER_TEMP/site/fake-star-system/"
+          python3 -m http.server 8123 --directory "$RUNNER_TEMP/site" >"$RUNNER_TEMP/http.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/http.pid"
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:8123/ >/dev/null && break
+            sleep 1
+          done
+          base=http://127.0.0.1:8123/fake-star-system
+          curl -sf "$base/" >/dev/null || { cat "$RUNNER_TEMP/http.log"; exit 1; }
+          for f in dist/*.wasm dist/*.js; do
+            curl -sf "$base/$(basename "$f")" >/dev/null || {
+              echo "子路径取不到 $(basename "$f") —— loader 的 URL 解析坏了"; exit 1; }
+          done
+
+      - name: Run smoke
+        # swiftshader flags 写在 tools/smoke.mjs 内（--enable-unsafe-webgpu --use-angle=swiftshader）
+        run: node tools/smoke.mjs http://127.0.0.1:8123/fake-star-system/
+
+      - name: Stop server
+        if: always()
+        run: kill "$(cat "$RUNNER_TEMP/http.pid")" 2>/dev/null || true
+
   build:
     name: build (${{ matrix.os }})
-    # release 产物只在打 tag 时构建；分支 push / PR 只跑质量门禁
+    # release 产物只在打 tag 时构建；分支 push / PR 只跑门禁（质量 + web 打包 + web 冒烟）
+    # needs 挂上全部门禁：任一红则 release 不产出，兑现「打 tag 前门禁已绿」
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: quality
+    needs: [quality, web-build, web-smoke]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -105,6 +258,9 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          # 只取三平台二进制；不加 pattern 会连 web-dist 一起下载，
+          # 于是 wasm/js/index.html 也会被挂进 Release（且没有 version.json）。
+          pattern: "fake-star-system-*"
           path: dist
           merge-multiple: true
 
@@ -113,3 +269,52 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+
+  # A1.4 静态托管：tag 触发即可部署到 GitHub Pages（需在仓库 Settings → Pages
+  # 把 Source 设为 GitHub Actions）。web 产物与桌面 release 共用同一 tag（D2）。
+  # 一键回滚 = 重新部署上一个 tag 的 workflow run（见 docs/web-deploy.md）。
+  # 注：GitHub Pages 不读 _headers（那是 Cloudflare Pages 特性），缓存走平台默认；
+  # 若要 hash 长缓存 + 自定义域，按 docs/web-deploy.md 切到 Cloudflare Pages。
+  deploy-pages:
+    name: Deploy to GitHub Pages
+    # 只依赖 web 两个门禁：Web 发布不该被 Windows / macOS 二进制构建拖住
+    # （站点能发、某个平台的 release 构建失败时，二者应各自独立判断）。
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [web-build, web-smoke]
+    runs-on: ubuntu-latest
+    permissions:
+      # job 级 permissions 会把没列出的 scope 全置 none，缺 contents: read 时
+      # 第一步 actions/checkout 就失败（官方 starter workflow 三项齐全）。
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: dist/
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Stamp version.json + _headers
+        # D2：web 产物带版本号与 commit，与桌面三平台共用 tag
+        run: node tools/prepare-deploy.mjs "${{ github.ref_name }}" "${{ github.sha }}"
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/
+
+      - id: deploy
+        uses: actions/deploy-pages@v4

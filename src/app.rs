@@ -4,7 +4,7 @@
 //! - 左键拖拽 = 环绕（yaw/pitch）
 //! - Shift + 拖拽 / 右键拖拽 / 中键拖拽 = 平移
 //! - 滚轮 = 以光标为锚点缩放
-//! - 方向键平移、+/- 缩放、0 回内太阳系、Esc 退出
+//! - 方向键平移、+/- 缩放、0 回内太阳系、Esc 退出（web 上改为分级：收起面板 → 退出全屏，见 roadmap B2）
 //! - Tab 纯净地图：收起全部面板/提示/坐标系，保留天体与区域标签，只留干净的地图；再按一次恢复
 
 use eframe::egui::{self, Color32, Id, Pos2, Rect, Sense};
@@ -32,6 +32,39 @@ struct SearchKeys {
     commit: bool,
     back: bool,
     cancel: bool,
+}
+
+/// 一次 Esc（或「关闭」按钮）该做什么（roadmap B2）。
+///
+/// 桌面保持 kiosk 语义：直接退出；浏览器不能关掉自己，改成分级——
+/// 有面板先收面板（进纯净地图），面板收尽再退出浏览器全屏。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EscAction {
+    /// 退出程序（仅桌面；web 上浏览器不允许脚本关窗）。
+    Close,
+    /// 收起全部浮动面板，进入纯净地图。
+    CollapsePanel,
+    /// 退出浏览器全屏（web 专属）。
+    ExitFullscreen,
+}
+
+/// 纯决策：按「是否 web / 搜索是否开着 / 是否有面板可收」定 Esc 的动作。
+///
+/// 抽成无 UI 依赖的纯函数，桌面与 wasm 共用同一套分级、便于无头测试；
+/// 副作用（发 Close、改 clean_map、调 JS exitFullscreen）留给调用点按目标执行。
+/// 搜索态返回 `None`：那一帧的 Esc 已被 `handle_type_search` 消费，这里不重复处理。
+pub(crate) fn esc_action(is_web: bool, search_open: bool, panel_open: bool) -> Option<EscAction> {
+    if search_open {
+        return None;
+    }
+    if !is_web {
+        return Some(EscAction::Close); // 桌面形态不退让
+    }
+    if panel_open {
+        Some(EscAction::CollapsePanel)
+    } else {
+        Some(EscAction::ExitFullscreen)
+    }
 }
 
 /// 预设视图：(内部 key, 按钮名, 视野半径 AU)
@@ -1567,10 +1600,30 @@ impl SolarApp {
             self.scene.light_follow = false;
             self.apply_jump(jump);
         }
-        // 无标题栏全屏：Esc 或「关闭」按钮退出。
-        // 搜索开着时 Esc 已经被 handle_type_search 消费，这里再守一道，免得同帧误关。
-        if (esc || close_clicked) && self.search.is_none() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        // Esc /「关闭」按钮（roadmap B2）：桌面保持 kiosk 直接退出；web 上分级——
+        // 先收起面板进纯净地图，面板已收尽再退出浏览器全屏（浏览器不允许脚本关窗）。
+        // 搜索开着时 Esc 已被 handle_type_search 消费，esc_action 里再守一道，免得同帧误关。
+        if (esc || close_clicked)
+            && let Some(action) = esc_action(
+                cfg!(target_arch = "wasm32"),
+                self.search.is_some(),
+                !clean_map,
+            )
+        {
+            match action {
+                EscAction::Close => {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                EscAction::CollapsePanel => {
+                    self.scene.clean_map = true;
+                    self.search = None;
+                    ui.ctx().request_repaint();
+                }
+                EscAction::ExitFullscreen => {
+                    #[cfg(target_arch = "wasm32")]
+                    crate::web::exit_fullscreen();
+                }
+            }
         }
 
         // 自测模式：第 30 帧点预设，第 210 帧退出

@@ -45,6 +45,20 @@ pub fn on_first_frame() {
     }
 }
 
+/// 退出浏览器全屏（roadmap B2：web 上 Esc 分级的最后一级）。
+///
+/// 浏览器不允许脚本关闭窗口，Esc 收到「无可收起面板」后走这里：
+/// 仅在确实处于全屏时才发 `exitFullscreen()`，且忽略 Promise 结果——
+/// 未全屏或用户手势不满足时拒绝是正常路径，不该 panic 或污染控制台。
+pub fn exit_fullscreen() {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    if doc.fullscreen_element().is_some() {
+        let _ = doc.exit_fullscreen();
+    }
+}
+
 /// 把可读错误渲染到 `#fallback` 的 crash 块（带「重试」按钮），藏掉 canvas 与 loading。
 fn show_error_page(msg: &str) {
     let Some(doc) = web_sys::window().and_then(|w| w.document()) else {

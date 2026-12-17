@@ -12,7 +12,68 @@ dist = "dist"
 # glue 实例化（70-90% 数据阶段由 web.rs 上报，首帧 90-100% 由 app.rs 收尾）。
 # 任何阶段抛错 → fssLoading("fail") 出「重试」按钮（location.reload）。
 # preload 置空，避免无谓预取。
+#
+# 路径解析（A1.4）：**不拼 {base}**。wasm / js 一律 `new URL('…', document.baseURI)`
+# 相对页面解析，因此根路径、GitHub Pages 项目页（/<repo>/）、Cloudflare Pages 都能用；
+# 若改回拼接 {base}，项目页会 404（绝对根路径 /xxx.wasm 不在 /<repo>/ 下）。
+#
+# 超时（A1.4）：下载 60 s（AbortSignal.timeout）→ 抓「网络挂着」；首帧 20 s 看门狗在
+# index.html 的 fssLoading 里（抓「适配器/驱动卡住」）。两者都落到失败态 + 重试。
+#
+# 用 TOML 多行字面量字符串（'''…'''）：内部双引号无需转义，改 loader 时不必数反斜杠。
 # 模板占位符只有 {base} / {js} / {wasm}（trunk 自动填充），其余大括号是字面量。
-pattern_script = "<script type=\"module\">if (document.getElementById(\"fallback\").hidden && document.getElementById(\"loading-fail\").hidden) { let ok = false; try { const a = await navigator.gpu.requestAdapter(); if (a) { const d = await a.requestDevice(); ok = !!d; if (d) d.destroy(); } } catch (e) {} if (!ok) { window.fssFallback(\"adapter-failed\"); } else { try { window.fssLoading(\"wasm\", 0); const resp = await fetch('{base}{wasm}'); if (!resp.ok) throw new Error(\"wasm 下载失败：HTTP \" + resp.status); const total = Number(resp.headers.get(\"Content-Length\")) || 0; let bytes; if (resp.body && total > 0) { const reader = resp.body.getReader(); const chunks = []; let received = 0; for (;;) { const r = await reader.read(); if (r.done) break; chunks.push(r.value); received += r.value.length; window.fssLoading(\"wasm\", (received / total) * 70); } bytes = new Uint8Array(received); let off = 0; for (const c of chunks) { bytes.set(c, off); off += c.length; } } else { bytes = new Uint8Array(await resp.arrayBuffer()); window.fssLoading(\"wasm\", 70); } window.fssLoading(\"data\", 75); const m = await import('{base}{js}'); const wasm = await m.default({ module_or_path: bytes }); window.wasmBindings = m; dispatchEvent(new CustomEvent(\"TrunkApplicationStarted\", { detail: wasm })); } catch (e) { window.fssLoading(\"fail\", 0, String((e && e.message) || e)); } } }</script>"
+pattern_script = '''<script type="module">
+if (document.getElementById("fallback").hidden && document.getElementById("loading-fail").hidden) {
+  let ok = false;
+  try {
+    const a = await navigator.gpu.requestAdapter();
+    if (a) {
+      const d = await a.requestDevice();
+      ok = !!d;
+      if (d) d.destroy();
+    }
+  } catch (e) {}
+  if (!ok) {
+    window.fssFallback("adapter-failed");
+  } else {
+    try {
+      window.fssLoading("wasm", 0);
+      const wasmUrl = new URL('{wasm}', document.baseURI);
+      const jsUrl = new URL('{js}', document.baseURI);
+      const resp = await fetch(wasmUrl, { signal: AbortSignal.timeout(60000) });
+      if (!resp.ok) throw new Error("wasm 下载失败：HTTP " + resp.status);
+      const total = Number(resp.headers.get("Content-Length")) || 0;
+      let bytes;
+      if (resp.body && total > 0) {
+        const reader = resp.body.getReader();
+        const chunks = [];
+        let received = 0;
+        for (;;) {
+          const r = await reader.read();
+          if (r.done) break;
+          chunks.push(r.value);
+          received += r.value.length;
+          window.fssLoading("wasm", (received / total) * 70);
+        }
+        bytes = new Uint8Array(received);
+        let off = 0;
+        for (const c of chunks) {
+          bytes.set(c, off);
+          off += c.length;
+        }
+      } else {
+        bytes = new Uint8Array(await resp.arrayBuffer());
+        window.fssLoading("wasm", 70);
+      }
+      window.fssLoading("data", 75);
+      const m = await import(jsUrl.href);
+      const wasm = await m.default({ module_or_path: bytes });
+      window.wasmBindings = m;
+      dispatchEvent(new CustomEvent("TrunkApplicationStarted", { detail: wasm }));
+    } catch (e) {
+      window.fssLoading("fail", 0, String((e && e.message) || e));
+    }
+  }
+}
+</script>'''
 pattern_preload = ""
-
