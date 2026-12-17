@@ -182,6 +182,76 @@ pub fn detect_tier(h: &Hardware) -> Tier {
     }
 }
 
+/* ---- 纹理上限自适应（roadmap A1.2）：与 Tier 解耦的渲染旋钮 ---- */
+
+/// 设备 `limits.max_texture_dimension_2d`（app 启动时从 wgpu adapter 填入）。
+/// 8192 是 D3D12 / Vulkan 桌面 GPU 的常见下限，无探测信息时按它兜底。
+static MAX_TEX_DIM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(8192);
+
+/// 启动时由应用层从 wgpu adapter 的 `limits` 填入真实值。
+pub fn set_max_texture_dim(v: u32) {
+    MAX_TEX_DIM.store(v.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn max_texture_dim() -> u32 {
+    MAX_TEX_DIM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 第 8 节地板约束：**钳制，不是禁令**。
+/// `render_scale_eff = clamp(q.render_scale, 1.0 / dpr_eff, 1.0)`：
+/// @1x 时地板=1.0（Low/Medium 失去降分辨率收益，stride / 段数抽稀仍生效）；
+/// 高 DPI 时地板 `1/dpr_eff` 变小、倍率照常生效（4K@2x Low 得 0.65、
+/// 手机 1080p@3x Low 得 0.65，总倍率 `dpr_eff × render_scale_eff` 分别 1.3 / 1.95）。
+pub fn render_scale_eff(render_scale: f32, dpr_eff: f32) -> f32 {
+    let dpr = if dpr_eff.is_finite() && dpr_eff > 0.0 {
+        dpr_eff
+    } else {
+        1.0
+    };
+    render_scale.clamp(1.0 / dpr, 1.0)
+}
+
+/// A1.2：DPR 上限。**默认不设上限**（返回 `INFINITY`，即 `dpr_eff = dpr`）；
+/// 仅当目标像素（`逻辑 × dpr_eff × render_scale_eff`）撑不住 `max_tex` 时，
+/// 才按 2 → 1.5 → 1 逐步收紧。参数归属独立：不由 `params(t)` 产出、
+/// 不受 `Governor` 升降档影响（数值上仍与档位的 `render_scale` 联动）。
+pub fn dpr_cap(logical_w: f32, logical_h: f32, dpr: f32, render_scale: f32, max_tex: u32) -> f32 {
+    let dpr = if dpr.is_finite() && dpr > 0.0 {
+        dpr
+    } else {
+        1.0
+    };
+    let logical_w = if logical_w.is_finite() && logical_w > 0.0 {
+        logical_w as f64
+    } else {
+        return f32::INFINITY;
+    };
+    let logical_h = if logical_h.is_finite() && logical_h > 0.0 {
+        logical_h as f64
+    } else {
+        return f32::INFINITY;
+    };
+    let max_tex = f64::from(max_tex.max(1));
+
+    // 某个 cap 是否安全：按串联采样算真实目标像素，两维都要 ≤ 纹理上限。
+    let fits = |cap: f32| -> bool {
+        let dpr_eff = f64::from(dpr.min(cap));
+        let rs_eff = f64::from(render_scale_eff(render_scale, dpr_eff as f32));
+        logical_w * dpr_eff * rs_eff <= max_tex && logical_h * dpr_eff * rs_eff <= max_tex
+    };
+
+    if fits(f32::INFINITY) {
+        return f32::INFINITY;
+    }
+    // 撞上限才收紧；候选里 cap > dpr 的项由 min() 自然无效，从 min(dpr, 2.0) 起步更直白
+    for cap in [dpr.min(2.0), 1.5, 1.0] {
+        if fits(cap) {
+            return cap;
+        }
+    }
+    1.0
+}
+
 /* ---- 帧时自适应 ---- */
 
 /// 滑动窗口长度；30 帧约 0.5 秒 @60fps。

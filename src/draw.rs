@@ -786,16 +786,28 @@ pub fn build_scene_with(
     } else {
         1.0
     };
-    let w_px = (rect.width() as f64 * ppp as f64 * f64::from(q.render_scale))
+    // A1.2 纹理上限自适应：目标像素 = 逻辑 × dpr_eff × render_scale_eff，
+    // 两次串联采样（dpr_eff 先于 render_scale_eff，地板 1/dpr_eff 依赖前者）。
+    // dpr_cap 默认不设上限，只在撑不住 max_texture_dimension_2d 时收紧。
+    let dpr_eff = ppp.min(crate::quality::dpr_cap(
+        rect.width(),
+        rect.height(),
+        ppp,
+        q.render_scale,
+        crate::quality::max_texture_dim(),
+    ));
+    let rs_eff = crate::quality::render_scale_eff(q.render_scale, dpr_eff);
+    let w_px = (rect.width() as f64 * f64::from(dpr_eff) * f64::from(rs_eff))
         .round()
         .max(1.0) as u32;
-    let h_px = (rect.height() as f64 * ppp as f64 * f64::from(q.render_scale))
+    let h_px = (rect.height() as f64 * f64::from(dpr_eff) * f64::from(rs_eff))
         .round()
         .max(1.0) as u32;
     let aspect = rect.width() as f64 / rect.height().max(1.0) as f64;
     let view_proj = camera.view_proj_local(aspect);
     let mut sd = SceneData::new(view_proj, camera.eye(), w_px, h_px);
-    sd.px_scale = q.render_scale;
+    // 离屏 target 相对屏幕物理像素（逻辑 × ppp）的倍率
+    sd.px_scale = dpr_eff * rs_eff / ppp;
     sd.ambient = 0.12;
     // 兜底方向；实际着色由 shader 按天体位置指向太阳计算
     sd.light_dir = Vec3::new(1.0, 0.0, 0.0);

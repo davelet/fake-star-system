@@ -4560,14 +4560,40 @@ fn quality_build_scene_thins_only_draw_data() {
     // 轨道折线：行星 / 探测器 / 卫星 / 系外行星四路都吃档位参数
     assert!(high.lines.len() > low.lines.len(), "轨道段数应随档位下降");
 
-    // 离屏 target 变小，但 blit 放大后屏幕上的小行星点径三档一致
-    assert_eq!(low.px_scale, quality::LOW.render_scale);
-    assert_eq!(high.px_scale, quality::HIGH.render_scale);
-    let screen_point_px = |sd: &render3d::SceneData| {
-        render3d::BELT_POINT_PX * sd.px_scale * (r.width() / sd.width_px as f32)
+    // 离屏 target：A1.2 地板钳制后 @1x 三档 render_scale_eff 都是 1.0
+    // （第 8 节口径：钳制不是禁令，@1x 失去降分辨率收益、stride/段数抽稀仍生效），
+    // 屏幕上的小行星点径因此三档一致 = BELT_POINT_PX。
+    assert_eq!(
+        quality::render_scale_eff(quality::LOW.render_scale, 1.0),
+        1.0
+    );
+    assert_eq!(low.px_scale, 1.0);
+    assert_eq!(high.px_scale, 1.0);
+    let screen_point_px = |sd: &render3d::SceneData, ppp: f32| {
+        // 屏幕物理像素 = 逻辑 × ppp；blit 把离屏放大 (ppp·r.width()/width_px) 倍
+        render3d::BELT_POINT_PX * sd.px_scale * (ppp * r.width() / sd.width_px as f32)
     };
-    assert!((screen_point_px(&low) - screen_point_px(&high)).abs() < 0.01);
-    assert!((screen_point_px(&high) - render3d::BELT_POINT_PX).abs() < 0.01);
+    assert!((screen_point_px(&low, 1.0) - screen_point_px(&high, 1.0)).abs() < 0.01);
+    assert!((screen_point_px(&high, 1.0) - render3d::BELT_POINT_PX).abs() < 0.01);
+
+    // 高 DPI（ppp=2）：地板 1/dpr_eff 变小、倍率照常生效——
+    // Low 得 0.65（总倍率 2×0.65=1.3，即第 8 节的 4K@2x 示例），High 得 1.0。
+    let low2 = draw::build_scene_with(quality::LOW, &cam, &scene, &world, r, 2.0);
+    let high2 = draw::build_scene_with(quality::HIGH, &cam, &scene, &world, r, 2.0);
+    assert_eq!(low2.px_scale, quality::LOW.render_scale);
+    assert_eq!(high2.px_scale, quality::HIGH.render_scale);
+    assert!(
+        (f64::from(low2.width_px)
+            - f64::from(r.width()) * 2.0 * f64::from(quality::LOW.render_scale))
+        .abs()
+            < 2.0,
+        "目标像素 = 逻辑 × dpr_eff × render_scale_eff"
+    );
+    assert!((screen_point_px(&low2, 2.0) - screen_point_px(&high2, 2.0)).abs() < 0.01);
+    assert!(
+        (screen_point_px(&high2, 2.0) - render3d::BELT_POINT_PX).abs() < 0.01,
+        "高 DPI 下三档屏幕点径仍一致 = BELT_POINT_PX"
+    );
 
     // README 的核心承诺：搜索 / 列表 / 计数与档位无关
     let snapshot = |p: quality::Params| {
@@ -4619,6 +4645,97 @@ fn quality_moon_orbits_respect_tier() {
         high.lines.len(),
         low.lines.len()
     );
+}
+
+/* ---- A1.2 纹理上限自适应：dpr_cap 与 render_scale_eff ---- */
+
+/// 验收①：未撞纹理上限的手机 1080p@3x 仍取 `min(3, dpr_cap) = 3`，
+/// 不被 cap 序列误钳到 2。
+#[test]
+fn dpr_cap_leaves_high_dpr_alone_when_it_fits() {
+    // 手机 1080p@3x：逻辑 360×800（CSS dp），dpr=3
+    let cap = quality::dpr_cap(360.0, 800.0, 3.0, 1.0, 8192);
+    assert_eq!(cap, f32::INFINITY, "撑得住就不设上限");
+    let dpr_eff = 3.0_f32.min(cap);
+    assert_eq!(dpr_eff, 3.0, "min(3, dpr_cap) 必须仍是 3");
+
+    // Low 档倍率照常生效：render_scale_eff=0.65，总倍率 3×0.65=1.95（第 8 节示例）
+    let rs_eff = quality::render_scale_eff(quality::LOW.render_scale, dpr_eff);
+    assert!((rs_eff - 0.65).abs() < 1e-6);
+    assert!((f64::from(dpr_eff) * f64::from(rs_eff) - 1.95).abs() < 1e-6);
+}
+
+/// 验收②：3840×2160@2x 打开不报错、画面完整。
+/// 4K@2x 目标像素恰为 3840×2160，常见上限 8192 / 4096 都撑得住 → 全分辨率；
+/// 5K@2x（逻辑 2560×1440 → 5120×2880）撞 4096 时收紧到 1.5，仍完整渲染。
+#[test]
+fn dpr_cap_4k_at_2x_renders_complete() {
+    let world = World::new();
+    let cam = Camera::from_pose(Vec3::ZERO, 2.30, 45.0_f64.to_radians(), 52.0);
+    let scene = Scene::default();
+    // 4K@2x：逻辑 1920×1080
+    let r = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+
+    // 8192 与 4096 上限都不撞（3840 ≤ 4096）→ 不设上限，全分辨率画面完整
+    for max_tex in [8192, 4096] {
+        let cap = quality::dpr_cap(1920.0, 1080.0, 2.0, 1.0, max_tex);
+        assert_eq!(cap, f32::INFINITY, "4K@2x 在 {max_tex} 上限下不应收紧");
+        let sd = draw::build_scene_with(quality::HIGH, &cam, &scene, &world, r, 2.0);
+        assert_eq!(sd.width_px, 3840);
+        assert_eq!(sd.height_px, 2160, "画面完整：全分辨率渲染");
+    }
+
+    // 5K@2x（iMac：逻辑 2560×1440 → 5120×2880）撞 4096 → 收紧到 1.5（3840×2160）
+    let cap = quality::dpr_cap(2560.0, 1440.0, 2.0, 1.0, 4096);
+    assert_eq!(cap, 1.5);
+    let r5k = Rect::from_min_size(Pos2::ZERO, Vec2::new(2560.0, 1440.0));
+    quality::set_max_texture_dim(4096);
+    let sd = draw::build_scene_with(quality::HIGH, &cam, &scene, &world, r5k, 2.0);
+    quality::set_max_texture_dim(8192);
+    assert!(
+        sd.width_px <= 4096 && sd.height_px <= 4096,
+        "收紧后必须不超纹理上限：{}×{}",
+        sd.width_px,
+        sd.height_px
+    );
+    assert!(
+        sd.width_px > 0 && sd.height_px > 0,
+        "画面完整，不许退化成空目标"
+    );
+}
+
+/// 收紧序列 2 → 1.5 → 1 的每一档都被验证；都撑不住时兜底 1.0。
+#[test]
+fn dpr_cap_tightens_in_2_1_5_1_order() {
+    // 逻辑 3000×2000（超大窗口）× dpr=3 × rs=1.0
+    // max=6200：2 档（6000×4000）撑得住 → 取 2
+    let cap = quality::dpr_cap(3000.0, 2000.0, 3.0, 1.0, 6200);
+    assert_eq!(cap, 2.0, "3000×2000×2=6000×4000 ≤ 6200");
+
+    // max=5000：2 撞（6000>5000）、1.5（4500×3000）撑住 → 1.5
+    let cap = quality::dpr_cap(3000.0, 2000.0, 3.0, 1.0, 5000);
+    assert_eq!(cap, 1.5, "3000×2000×1.5=4500×3000 ≤ 5000");
+
+    // max=4000：1.5 也撞（4500>4000）→ 兜底 1.0
+    let cap = quality::dpr_cap(3000.0, 2000.0, 3.0, 1.0, 4000);
+    assert_eq!(cap, 1.0);
+}
+
+/// 地板约束是钳制不是禁令：@1x 钳到 1.0；高 DPI 时 `1/dpr_eff` 地板变小、倍率生效。
+#[test]
+fn render_scale_eff_floor_is_clamp_not_ban() {
+    // @1x：地板=1.0，Low/Medium 全钳到 1.0
+    assert_eq!(quality::render_scale_eff(0.65, 1.0), 1.0);
+    assert_eq!(quality::render_scale_eff(0.85, 1.0), 1.0);
+    assert_eq!(quality::render_scale_eff(1.0, 1.0), 1.0);
+    // 4K@2x Low：地板 0.5 < 0.65 → 倍率照常（总 2×0.65=1.3）
+    assert_eq!(quality::render_scale_eff(0.65, 2.0), 0.65);
+    // 1080p@3x Low：地板 1/3 < 0.65 → 0.65（总 3×0.65=1.95）
+    assert_eq!(quality::render_scale_eff(0.65, 3.0), 0.65);
+    // dpr 很高、render_scale 极小时钳到地板：目标像素恰为逻辑尺寸
+    assert!((quality::render_scale_eff(0.1, 4.0) - 0.25).abs() < 1e-6);
+    // 上界永远 1.0
+    assert_eq!(quality::render_scale_eff(1.5, 1.0), 1.0);
 }
 
 /// A0.8 spike：`copy_texture_to_buffer` + `map_async` 异步回读跑通一次，

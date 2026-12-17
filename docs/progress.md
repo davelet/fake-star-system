@@ -27,6 +27,7 @@
 | 编号 | 工作 | 状态 | 备注 |
 |---|---|---|---|
 | A1.1 | 初始化三态 | ✅ | `ok` / `no-webgpu` / `adapter-failed` 三态分流：`index.html` 同步脚本拦 `!navigator.gpu` 与自检态，Trunk loader 补 `requestAdapter()` → `requestDevice()` 双探测（探测不过不进 wasm）；文案含浏览器版本建议（Chrome/Edge 113+、Firefox 141+、Safari 26+）与 adapter-failed 四条排查清单；`?fauxno=1` / `?fauxadapter=1` 自检入口；四态截图存 `docs/evidence/a1-*.png`（adapter-failed 真机 `--disable-gpu` 与自检两条路径字节一致） |
+| A1.2 | 纹理上限自适应 | ✅ | `quality.rs` 产出独立旋钮 `dpr_cap`（默认 INFINITY 不设上限；仅目标像素 `逻辑 × dpr_eff × render_scale_eff` 撑不住 `max_texture_dimension_2d` 时按 2 → 1.5 → 1 收紧）与 `render_scale_eff = clamp(q.render_scale, 1/dpr_eff, 1.0)` 地板钳制（第 8 节口径）；与 `Tier` 解耦（不由 `params(t)` 产出、不受 Governor 影响）；`app.rs` 启动时从 wgpu adapter limits 填 `max_texture_dim`。验收：4K@2x 全分辨率完整（3840×2160 在 8192/4096 上限都不撞）、手机 1080p@3x 取 `min(3, dpr_cap)=3` 不误钳、5K@2x 撞 4096 收紧 1.5、序列 2→1.5→1 逐档锁定 |
 
 ## 跨期坑位记录
 
@@ -39,6 +40,5 @@
 
 ## 下一步（按 roadmap 顺序）
 
-1. A1.2 纹理上限自适应（`quality.rs` 产出独立 `dpr_cap`，默认不设上限，仅 `limits.max_texture_dimension_2d` 撑不住时 2 → 1.5 → 1 收紧；与 `Tier` 解耦，口径见 roadmap 第 8 节）
-2. A1.3 首屏分阶段 loading（wasm / 数据解压 / 首帧，失败可重试）
-3. A1.4 静态托管上线（Cloudflare Pages / GitHub Pages + 自定义域 + 缓存头 + 一键回滚；需账号配合）
+1. A1.3 首屏分阶段 loading（wasm / 数据解压 / 首帧，失败可重试；弱网 Fast 3G 验收）
+2. A1.4 静态托管上线（Cloudflare Pages / GitHub Pages + 自定义域 + 缓存头 + 一键回滚；需账号配合）

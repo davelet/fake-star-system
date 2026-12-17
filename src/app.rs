@@ -171,6 +171,10 @@ impl SolarApp {
         crate::fonts::install(&cc.egui_ctx);
         // 注入 wgpu 常驻资源（管线 / 球体网格 / 离屏目标）
         crate::render3d::install_gpu_state(cc);
+        // A1.2：纹理上限自适应需要设备的真实 limits（dpr_cap 由此收紧）
+        if let Some(rs) = cc.wgpu_render_state.as_ref() {
+            quality::set_max_texture_dim(rs.adapter.limits().max_texture_dimension_2d);
+        }
         let mut app = Self::new_headless();
         app.governor = Governor::new(hardware_from_cc(cc));
         quality::set_tier(app.governor.tier());
