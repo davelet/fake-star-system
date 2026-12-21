@@ -4839,3 +4839,254 @@ fn gpu_async_readback_nonblocking() {
         .expect("同步回读失败");
     assert_eq!(px, sync_px, "异步回读与同步回读应逐像素一致");
 }
+
+/* ============================ 悬停卡片 ============================ */
+
+/// 人工卡片的名字必须真的在世界表里：错一个字就会静默变成「查不到」。
+#[test]
+fn curated_cards_reference_real_objects() {
+    let world = World::new();
+    let known: Vec<&str> = world
+        .bodies
+        .iter()
+        .map(|b| b.name)
+        .chain(world.moons.iter().map(|m| m.name))
+        .chain(world.probes.iter().map(|p| p.name))
+        .chain(world.stars.iter().map(|s| s.name))
+        .chain(world.exoplanets.iter().map(|p| p.name))
+        .chain(world.galaxies.iter().map(|g| g.name))
+        .chain(std::iter::once(world.milky_way.name))
+        .collect();
+    let mut bad = Vec::new();
+    for (name, card) in crate::world::curated_cards() {
+        if !known.contains(&name) {
+            bad.push(name);
+        }
+        assert!(!card.kind.is_empty(), "{name}: 卡片缺类型");
+        assert!(!card.facts.is_empty(), "{name}: 卡片缺参数");
+        assert!(!card.summary.is_empty(), "{name}: 卡片缺一句话说明");
+    }
+    assert!(bad.is_empty(), "卡片名在世界表里找不到: {bad:?}");
+}
+
+/// 太阳/行星/矮行星/卫星/探测器必须都能点开卡片。
+#[test]
+fn every_solar_system_member_has_a_card() {
+    let world = World::new();
+    let mut missing = Vec::new();
+    for name in world
+        .bodies
+        .iter()
+        .map(|b| b.name)
+        .chain(world.moons.iter().map(|m| m.name))
+        .chain(world.probes.iter().map(|p| p.name))
+    {
+        if world.card(name).is_none() {
+            missing.push(name);
+        }
+    }
+    assert!(missing.is_empty(), "这些天体没有卡片: {missing:?}");
+}
+
+/// 太阳卡片要回答用户的问题：大小、结构、内外温度、1 AU 是几倍直径。
+#[test]
+fn sun_card_reports_size_structure_and_temperature() {
+    let world = World::new();
+    let card = world.card("太阳").expect("太阳必须有卡片");
+    let text = card
+        .facts
+        .iter()
+        .map(|(k, v)| format!("{k} {v}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    for want in ["半径", "质量", "结构", "核心", "光球", "日冕"] {
+        assert!(text.contains(want), "太阳卡片缺「{want}」: {text}");
+    }
+    // 1 AU ÷ 太阳直径 = 149,597,870.7 / 1,391,400 ≈ 107.5
+    let (_, au) = card
+        .facts
+        .iter()
+        .find(|(k, _)| k == "1 AU")
+        .expect("应有 1 AU 标尺");
+    assert!(
+        au.contains("107.5"),
+        "1 AU 标尺应为 107.5 个太阳直径，实际 {au}"
+    );
+    assert!(
+        card.summary.contains("聚变"),
+        "说明应提到核聚变: {}",
+        card.summary
+    );
+}
+
+/// 没写人工描述的目录天体（红矮星、系外行星）按真实数据自动出卡。
+#[test]
+fn auto_card_falls_back_to_real_data() {
+    let world = World::new();
+    let star = world
+        .stars
+        .iter()
+        .find(|s| crate::world::curated_card(s.name).is_none())
+        .expect("应有未撰写描述的恒星");
+    let card = world.card(star.name).expect("未撰写的恒星也应自动出卡");
+    assert!(
+        card.facts.iter().any(|(k, _)| k == "距离"),
+        "{:?}",
+        card.facts
+    );
+
+    let exo = world
+        .exoplanets
+        .iter()
+        .find(|x| crate::world::curated_card(x.name).is_none())
+        .expect("应有未撰写描述的系外行星");
+    let card = world.card(exo.name).expect("系外行星应自动出卡");
+    for want in ["母星", "公转", "宜居带"] {
+        assert!(
+            card.facts.iter().any(|(k, _)| k == want),
+            "{want} 缺失: {:?}",
+            card.facts
+        );
+    }
+}
+
+/// 悬停太阳：卡片弹出、留在画布内、不压住光标；移开后收起。
+#[test]
+fn hovering_the_sun_opens_its_card() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    // 第一帧先建立命中表（立即模式下悬停用的是当帧命中，但先跑一帧让面板布局稳定）
+    frame_events(&ctx, &mut app, 0.0, Vec::new());
+    let center = rect().center();
+    frame_events(
+        &ctx,
+        &mut app,
+        1.0 / 60.0,
+        vec![egui::Event::PointerMoved(center)],
+    );
+    let r = app.card_rect().expect("悬停太阳应弹出卡片");
+    assert!(rect().contains_rect(r), "卡片应留在画布内: {r:?}");
+    assert!(
+        !r.contains(center),
+        "卡片不应压住光标（否则会自我闪断）: {r:?}"
+    );
+
+    // 移开 → 收起。挑一个既不在面板上、也没有任何命中框的空白点
+    // （星空里到处是暗星的标签，随便指定坐标很容易正好悬停到另一颗星上）。
+    let away = empty_canvas_point(&app).expect("应能找到一个空白点");
+    frame_events(
+        &ctx,
+        &mut app,
+        2.0 / 60.0,
+        vec![egui::Event::PointerMoved(away)],
+    );
+    assert!(app.card_rect().is_none(), "移开后卡片应收起（{away:?}）");
+}
+
+/// 画布上既不被面板遮挡、也没落进任何命中框的点。
+fn empty_canvas_point(app: &SolarApp) -> Option<Pos2> {
+    let r = rect();
+    for yi in 1..24 {
+        for xi in 1..36 {
+            let p = Pos2::new(
+                r.min.x + r.width() * xi as f32 / 36.0,
+                r.min.y + r.height() * yi as f32 / 24.0,
+            );
+            if app.panel_rects().iter().any(|pr| pr.contains(p)) {
+                continue;
+            }
+            if app.hits().iter().any(|h| h.rect.contains(p)) {
+                continue;
+            }
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// 纯净地图（Tab）里不弹卡片：那里只留干净的地图。
+#[test]
+fn clean_map_hides_hover_card() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    frame_events(&ctx, &mut app, 0.0, Vec::new());
+    frame_events(
+        &ctx,
+        &mut app,
+        1.0 / 60.0,
+        vec![egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(app.clean_map(), "Tab 应进入纯净地图");
+    frame_events(
+        &ctx,
+        &mut app,
+        2.0 / 60.0,
+        vec![egui::Event::PointerMoved(rect().center())],
+    );
+    assert!(app.card_rect().is_none(), "纯净地图里不应弹卡片");
+}
+
+/// 每张卡片都要能在画布四个角落排得下：不越界、不产生非有限顶点。
+#[test]
+fn every_card_renders_inside_canvas() {
+    let world = World::new();
+    let mut names: Vec<String> = world
+        .bodies
+        .iter()
+        .map(|b| b.name.to_string())
+        .chain(world.moons.iter().map(|m| m.name.to_string()))
+        .chain(world.probes.iter().map(|p| p.name.to_string()))
+        .chain(crate::world::curated_cards().map(|(n, _)| n.to_string()))
+        .collect();
+    names.sort();
+    names.dedup();
+
+    let ctx = Context::default();
+    let corners = [
+        Pos2::new(16.0, 16.0),
+        Pos2::new(W - 16.0, 16.0),
+        Pos2::new(16.0, H - 16.0),
+        Pos2::new(W - 16.0, H - 16.0),
+    ];
+    for name in names {
+        let card = world.card(&name).unwrap_or_else(|| panic!("{name} 无卡片"));
+        for marker in corners {
+            let input = RawInput {
+                screen_rect: Some(rect()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let r = draw::hover_card(
+                    ui.ctx(),
+                    rect(),
+                    marker,
+                    Rect::from_center_size(marker, Vec2::splat(30.0)),
+                    &[],
+                    [255, 210, 122],
+                    &card,
+                );
+                assert!(rect().contains_rect(r), "{name} 的卡片越界: {r:?}");
+                assert!(r.height() < rect().height(), "{name} 的卡片高过画布: {r:?}");
+            });
+            let shapes = std::mem::take(&mut out.shapes);
+            let prims = ctx.tessellate(shapes, out.pixels_per_point);
+            out.textures_delta.clear();
+            for p in &prims {
+                if let egui::epaint::Primitive::Mesh(mesh) = &p.primitive {
+                    for v in &mesh.vertices {
+                        assert!(
+                            v.pos.x.is_finite() && v.pos.y.is_finite(),
+                            "{name}: 卡片顶点非有限"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

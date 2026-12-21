@@ -149,7 +149,7 @@ jobs:
 
   # D1 门禁 2/2（结构）：Playwright Chromium + swiftshader 在 Linux 上跑一遍。
   # 像素级断言不放这里：Linux + SwiftShader(Vulkan) 上画布本身呈现纯白，而同一页面
-  # 藏掉画布后底色正常、纯红探针也正常（见 docs/progress.md 坑位），属该环境的呈现
+  # 藏掉画布后底色正常、纯红探针也正常，属该环境的呈现
   # 差异，不能当成应用渲染失败。这里只验首帧回调、自动聚焦、输入不崩、无报错。
   # 三浏览器（Firefox/WebKit）留到 A3.2。
   web-smoke:

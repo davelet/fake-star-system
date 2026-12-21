@@ -31,7 +31,7 @@ import { join } from "node:path";
 const url = process.argv[2] || "http://127.0.0.1:8123";
 // SMOKE_BROWSER=chromium（默认）| firefox | webkit
 // A1.4 三浏览器实机：CI 默认仍是 Chromium；firefox / webkit 用于本地/实机过测
-// （webkit 是 Safari 的引擎近似，真 Safari 仍需 macOS 实机，见 progress.md）。
+// （webkit 是 Safari 的引擎近似，真 Safari 仍需 macOS 实机）。
 const KIND = process.env.SMOKE_BROWSER || "chromium";
 // SMOKE_EXPECT_FALLBACK=1：断言页面「应」落到 no-webgpu 兜底态
 // （引擎不支持 WebGPU 时，正确的交付就是干净的兜底页，不是白屏/崩溃）。

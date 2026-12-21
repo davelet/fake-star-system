@@ -1644,6 +1644,253 @@ impl World {
     }
 }
 
+/* ============================ 悬停卡片 ============================ */
+
+/// 打包时压缩嵌入的人工描述（源文件 `data/cards.json`，由 build.rs 生成）。
+const CARDS_JSON_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cards.json.gz"));
+
+#[derive(Deserialize)]
+struct CardJson {
+    name: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    facts: Vec<(String, String)>,
+    #[serde(default)]
+    summary: String,
+}
+
+#[derive(Deserialize)]
+struct CardsJson {
+    cards: Vec<CardJson>,
+}
+
+/// 人工撰写的卡片正文（按天体名索引；没写的由 [`World::card`] 自动生成）。
+pub struct Card {
+    pub kind: &'static str,
+    /// (参数名, 值) 两列
+    pub facts: &'static [(&'static str, &'static str)],
+    pub summary: &'static str,
+}
+
+static CARDS: LazyLock<Vec<(&'static str, Card)>> = LazyLock::new(load_cards);
+
+fn load_cards() -> Vec<(&'static str, Card)> {
+    use std::io::Read;
+
+    let mut json = String::new();
+    flate2::read::GzDecoder::new(CARDS_JSON_GZ)
+        .read_to_string(&mut json)
+        .expect("解压内嵌 cards.json.gz 失败");
+    let raw: CardsJson = serde_json::from_str(&json).expect("解析内嵌 cards.json 失败");
+    raw.cards
+        .into_iter()
+        .map(|c| {
+            let facts: Vec<(&'static str, &'static str)> = c
+                .facts
+                .into_iter()
+                .map(|(k, v)| (leak(k), leak(v)))
+                .collect();
+            (
+                leak(c.name),
+                Card {
+                    kind: leak(c.kind),
+                    facts: Box::leak(facts.into_boxed_slice()),
+                    summary: leak(c.summary),
+                },
+            )
+        })
+        .collect()
+}
+
+/// 人工卡片（没写返回 None）。
+pub fn curated_card(name: &str) -> Option<&'static Card> {
+    CARDS.iter().find(|(n, _)| *n == name).map(|(_, c)| c)
+}
+
+/// 全部人工卡片：测试用核对「名字都真实存在」「正文不为空」。
+pub fn curated_cards() -> impl Iterator<Item = (&'static str, &'static Card)> {
+    CARDS.iter().map(|(n, c)| (*n, c))
+}
+
+/// 一张可直接上屏的卡片：人工描述优先，缺省按真实数据自动拼。
+#[derive(Clone, Debug)]
+pub struct CardView {
+    pub name: String,
+    pub kind: String,
+    pub facts: Vec<(String, String)>,
+    pub summary: String,
+}
+
+/// 「1 AU 相当于多少个该天体直径」——太阳/行星尺度的直观标尺。
+fn au_per_diameter(rkm: f64, name: &str) -> String {
+    let n = AU_KM / (2.0 * rkm);
+    let num = if n >= 1000.0 {
+        group_thousands(n.round() as u64)
+    } else if n >= 10.0 {
+        format!("{n:.1}")
+    } else {
+        format!("{n:.2}")
+    };
+    format!("{num} 个{name}直径")
+}
+
+impl World {
+    /// 悬停卡片：按天体名取。人工卡片优先；目录里没写描述的小星、
+    /// 系外行星按当前真实数据自动拼一张，保证「每个星体都点得开」。
+    pub fn card(&self, name: &str) -> Option<CardView> {
+        if let Some(c) = curated_card(name) {
+            let mut facts: Vec<(String, String)> = c
+                .facts
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            // 太阳/行星/矮行星/小行星统一补一条 AU 标尺，数值一律按真实半径现算
+            if let Some(b) = self.bodies.iter().find(|b| b.name == name)
+                && b.rkm > 0.0
+            {
+                facts.push(("1 AU".to_string(), au_per_diameter(b.rkm, b.name)));
+            }
+            return Some(CardView {
+                name: name.to_string(),
+                kind: c.kind.to_string(),
+                facts,
+                summary: c.summary.to_string(),
+            });
+        }
+        self.auto_card(name)
+    }
+
+    /// 没写人工描述的条目：半径、轨道、周期、距离全部来自 `data/world.json`。
+    fn auto_card(&self, name: &str) -> Option<CardView> {
+        let diameter = |rkm: f64| format!("{} km", group_thousands((rkm * 2.0).round() as u64));
+        // 周期用 fmt_light 走同一套分级：<1 天给小时、>1 年给年
+        let period = |days: f64| fmt_light(days * 86_400.0);
+        let view = |kind: String, facts: Vec<(String, String)>| CardView {
+            name: name.to_string(),
+            kind,
+            facts,
+            summary: String::new(),
+        };
+
+        if let Some(b) = self.bodies.iter().find(|b| b.name == name) {
+            let kind = match b.cat {
+                Cat::Star => "恒星",
+                Cat::Planet => "行星",
+                Cat::Dwarf => "矮行星",
+                Cat::Asteroid => "小行星",
+            };
+            let mut facts = Vec::new();
+            if b.dist > 0.0 {
+                facts.push(("距日".to_string(), fmt_dist(b.dist)));
+            }
+            facts.push(("直径".to_string(), diameter(b.rkm)));
+            if let Some(e) = b.elem {
+                facts.push(("公转".to_string(), period(e.period_days())));
+            }
+            if b.rot_h != 0.0 {
+                facts.push(("自转".to_string(), fmt_light(b.rot_h.abs() * 3600.0)));
+            }
+            if b.tilt_deg.abs() > 0.01 {
+                facts.push(("轴倾角".to_string(), format!("{:.1}°", b.tilt_deg)));
+            }
+            if b.ring.is_some() {
+                facts.push(("环系".to_string(), "有".to_string()));
+            }
+            facts.push(("1 AU".to_string(), au_per_diameter(b.rkm, b.name)));
+            return Some(view(kind.to_string(), facts));
+        }
+
+        if let Some(m) = self.moons.iter().find(|m| m.name == name) {
+            let parent = self
+                .bodies
+                .iter()
+                .find(|b| b.id == m.parent)
+                .map_or("", |b| b.name);
+            let mut facts = vec![
+                ("母星".to_string(), parent.to_string()),
+                ("直径".to_string(), diameter(m.rkm)),
+                ("轨道半径".to_string(), fmt_dist(m.a)),
+                ("公转".to_string(), period(m.period_d)),
+            ];
+            if m.tidal_lock {
+                facts.push(("潮汐锁定".to_string(), "是，永远同一面朝向母星".to_string()));
+            }
+            return Some(view(format!("卫星 · 绕{parent}运行"), facts));
+        }
+
+        if let Some(p) = self.probes.iter().find(|p| p.name == name) {
+            let mut facts = vec![("距日".to_string(), fmt_dist(p.dist))];
+            if !p.note.is_empty() {
+                facts.push(("备注".to_string(), p.note.to_string()));
+            }
+            return Some(view("探测器".to_string(), facts));
+        }
+
+        if let Some(s) = self.stars.iter().find(|s| s.name == name) {
+            let mut facts = vec![(
+                "距离".to_string(),
+                format!("{} 光年（{}）", s.d_ly, fmt_dist(s.dist_au())),
+            )];
+            if s.lat_deg.abs() > 0.5 {
+                facts.push(("黄纬".to_string(), format!("{:.1}°", s.lat_deg)));
+            }
+            if !s.note.is_empty() {
+                facts.push(("行星系统".to_string(), s.note.to_string()));
+            }
+            return Some(view("恒星".to_string(), facts));
+        }
+
+        if let Some(x) = self.exoplanets.iter().find(|x| x.name == name) {
+            let mut facts = vec![
+                ("母星".to_string(), x.parent.to_string()),
+                ("轨道半长轴".to_string(), fmt_dist(x.a)),
+            ];
+            if x.period_d > 0.0 {
+                facts.push(("公转".to_string(), period(x.period_d)));
+            }
+            if x.mass_me > 0.0 {
+                facts.push(("质量".to_string(), format!("{:.2} 个地球", x.mass_me)));
+            }
+            facts.push((
+                "宜居带".to_string(),
+                if x.hz { "是" } else { "否" }.to_string(),
+            ));
+            if !x.note.is_empty() {
+                facts.push(("备注".to_string(), x.note.to_string()));
+            }
+            return Some(view("系外行星".to_string(), facts));
+        }
+
+        let galaxy = if self.milky_way.name == name {
+            Some(&self.milky_way)
+        } else {
+            self.galaxies.iter().find(|g| g.name == name)
+        };
+        if let Some(g) = galaxy {
+            let mut facts = vec![
+                (
+                    "距离".to_string(),
+                    format!(
+                        "{} 光年",
+                        group_thousands((g.dist_au() / LY_AU).round() as u64)
+                    ),
+                ),
+                (
+                    "盘半径".to_string(),
+                    format!("{} 光年", group_thousands(g.radius_ly().round() as u64)),
+                ),
+            ];
+            if !g.note.is_empty() {
+                facts.push(("备注".to_string(), g.note.to_string()));
+            }
+            return Some(view(g.kind.to_string(), facts));
+        }
+
+        None
+    }
+}
+
 /* ---------- 格式化 ---------- */
 
 pub fn group_thousands(n: u64) -> String {

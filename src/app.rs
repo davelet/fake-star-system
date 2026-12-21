@@ -153,6 +153,9 @@ pub struct SolarApp {
     selftest: Option<(String, u32)>,
     /// 画质档位状态机（硬件探测 + 帧时自适应 + 手动覆盖）
     governor: Governor,
+    /// 上一帧悬停卡片的矩形（没弹为 None）。正式构建不读，只给测试断言。
+    #[cfg_attr(not(test), allow(dead_code))]
+    card_rect: Option<Rect>,
 }
 
 /// 启动位姿：八大行星全景，观察角沿用默认（斜 45° 俯视）。
@@ -236,6 +239,7 @@ impl SolarApp {
             clock: 0.0,
             selftest: None,
             governor: Governor::headless(),
+            card_rect: None,
         }
     }
 
@@ -646,6 +650,12 @@ impl SolarApp {
         &self.hits
     }
 
+    /// 上一帧悬停卡片的矩形（测试断言用；None = 没弹）。
+    #[cfg(test)]
+    pub fn card_rect(&self) -> Option<Rect> {
+        self.card_rect
+    }
+
     /// 暴露面板矩形供测试测量。
     #[cfg(test)]
     pub fn panel_rects(&self) -> &[Rect] {
@@ -996,6 +1006,33 @@ impl SolarApp {
                 self.clock,
             );
         }
+
+        // ---------- 悬停卡片 ----------
+        // 悬停到天体标记或它的标签时，贴在旁边弹一张描述卡。纯净地图里不弹，
+        // 卡片本身不可交互（鼠标穿得过去），不会挡住下一帧的命中判定。
+        self.card_rect = None;
+        if !clean_map
+            && let Some(p) = canvas_hover
+            && let Some(hit) = draw::hit_at(&self.hits, p)
+            && let Some(card) = self.world.card(&hit.name)
+        {
+            // 卡片贴在「标记 + 名牌」的并集框外侧：光标可能落在标记上、也可能落在名牌上，
+            // 只按其中一个框定位会把自己这半边的名牌压掉。
+            let span = self
+                .hits
+                .iter()
+                .filter(|h| h.name == hit.name)
+                .fold(hit.rect, |acc, h| acc.union(h.rect));
+            self.card_rect = Some(draw::hover_card(
+                ui.ctx(),
+                rect,
+                hit.marker,
+                span,
+                &self.panel_rects,
+                hit.rgb,
+                &card,
+            ));
+        }
         let _ = ui.interact(rect, ui.scope_id().with("canvas"), Sense::click_and_drag());
 
         // ---------- 浮动面板 ----------
@@ -1014,6 +1051,7 @@ impl SolarApp {
             clock,
             governor,
             selftest: _,
+            card_rect: _,
         } = self;
 
         panel_rects.clear();

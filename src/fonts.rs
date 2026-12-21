@@ -2,7 +2,8 @@
 //!
 //! egui 默认字体只有拉丁/西里尔，浏览器里也没有系统字体兜底，
 //! 中文必须自带：`assets/NotoSansSC-subset.otf` 由 `tools/subset-font.py`
-//! 从源码中文串 + `data/world.json` 中文字段 + 动态字表三路取材子集化生成。
+//! 从源码中文串 + `data/world.json` / `data/cards.json` 中文字段 + 动态字表
+//! 三路取材子集化生成。
 //!
 //! 注册为 Proportional / Monospace 的**兜底**（`FontPriority::Lowest`）：
 //! 拉丁仍走默认字体，缺字才落到子集，桌面/浏览器行为一致。
@@ -120,6 +121,7 @@ mod tests {
             }
         }
         scan(&root.join("data").join("world.json"));
+        scan(&root.join("data").join("cards.json"));
         assert!(
             missing.is_empty(),
             "子集字体缺源码字符:\n{}",

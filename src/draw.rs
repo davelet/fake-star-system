@@ -2545,3 +2545,152 @@ pub fn light_reached(world: &World, light_t: f64) -> String {
 // keep egui::Shape import used
 #[allow(unused_imports)]
 use eframe::egui::Shape;
+
+/* ============================ 悬停卡片 ============================ */
+
+/// 卡片内容宽度（px）。正文按它换行，长条目不会把卡片撑出屏幕。
+pub const CARD_W: f32 = 322.0;
+
+/// 悬停天体时贴在其标记旁的信息卡。
+///
+/// 位置规则：标签在右就把卡片放左边，反过来也一样——避免卡片压住
+/// 天体名；两边都放得下时优先选不压 `avoid` 里浮动面板的那侧；
+/// 再按估算尺寸夹进画布，最后交给 egui 的 `constrain_to` 兜底。
+/// 卡片本身 `interactable(false)`：鼠标能"穿"过去，不会因为卡片出现
+/// 反而挡住下层的悬停命中（否则会自己把自己闪掉）。
+///
+/// 返回卡片实际占用的屏幕矩形（测试断言与后续避让用）。
+pub fn hover_card(
+    ctx: &eframe::egui::Context,
+    rect: Rect,
+    marker: Pos2,
+    label: Rect,
+    avoid: &[Rect],
+    body_rgb: [u8; 3],
+    card: &crate::world::CardView,
+) -> Rect {
+    use eframe::egui::{self, RichText};
+
+    let accent = rgb(body_rgb, 255);
+    // 估算高度：标题 + 每条参数 +（有说明时）说明段。宁可估高一点：
+    // Area 的 constrain_to 要到下一帧才按真实尺寸生效，首帧只能靠这个估值。
+    let est_h =
+        78.0 + card.facts.len() as f32 * 27.0 + if card.summary.is_empty() { 0.0 } else { 76.0 };
+    let gap = 20.0;
+    let to_right = label.center().x <= marker.x;
+    let pad = 12.0;
+    // 贴在 label（标记 + 名牌的并集框）外侧，而不是标记旁 gap 处：
+    // 名牌比标记宽得多，从标记算起会把「火星 1.52 AU」这类名牌压掉半截。
+    let right_x = (label.max.x + gap).clamp(
+        rect.min.x + pad,
+        (rect.max.x - CARD_W - pad).max(rect.min.x + pad),
+    );
+    let left_x = (label.min.x - gap - CARD_W).clamp(
+        rect.min.x + pad,
+        (rect.max.x - CARD_W - pad).max(rect.min.x + pad),
+    );
+    let y = (marker.y - 30.0).clamp(
+        rect.min.y + pad,
+        (rect.max.y - est_h - pad).max(rect.min.y + pad),
+    );
+    // 两侧里优先挑不压浮动面板的那边；两边都压时取遮挡面积小的。
+    let cand = |x: f32| Rect::from_min_size(pos2(x, y), vec2(CARD_W, est_h));
+    let overlap = |r: Rect| {
+        avoid
+            .iter()
+            .map(|p| {
+                let i = r.intersect(*p);
+                if i.width() > 0.0 && i.height() > 0.0 {
+                    i.area()
+                } else {
+                    0.0
+                }
+            })
+            .sum::<f32>()
+    };
+    let (pref, alt) = if to_right {
+        (right_x, left_x)
+    } else {
+        (left_x, right_x)
+    };
+    let x = if overlap(cand(pref)) <= overlap(cand(alt)) {
+        pref
+    } else {
+        alt
+    };
+
+    let mut frame = egui::Frame::popup(ctx.style_of(egui::Theme::Dark).as_ref());
+    frame.fill = Color32::from_rgba_unmultiplied(11, 15, 25, 244);
+    frame.stroke = Stroke::new(1.0, rgb(body_rgb, 110));
+    frame.corner_radius = egui::CornerRadius::same(10);
+    frame.inner_margin = egui::Margin::symmetric(14, 12);
+
+    egui::Area::new(egui::Id::unique("hover_card"))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .movable(false)
+        .fixed_pos(pos2(x, y))
+        .constrain_to(rect.shrink(6.0))
+        .show(ctx, |ui| {
+            frame.show(ui, |ui| {
+                ui.set_min_width(CARD_W - 28.0);
+                ui.set_max_width(CARD_W - 28.0);
+                // 标题行：色点 + 名字 + 右侧类型
+                ui.horizontal(|ui| {
+                    let (dot, _) = ui.allocate_exact_size(vec2(9.0, 9.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.5, accent);
+                    ui.label(RichText::new(&card.name).size(15.0).strong().color(FG));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(&card.kind).size(10.5).color(SUB));
+                    });
+                });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(2.0);
+
+                // 参数两列：左列定宽（名），右列定宽换行（值）。
+                // 不用 egui::Grid——它的列宽按内容测量，长值不会在卡片宽度内换行，
+                // 会把一张卡片撑成一条竖线（实测高度能从 340 px 涨到 780 px）。
+                let content_w = CARD_W - 28.0;
+                for (k, v) in &card.facts {
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(62.0, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.label(RichText::new(k).size(11.0).color(SUB));
+                            },
+                        );
+                        let rest = (content_w - 62.0 - ui.spacing().item_spacing.x).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(rest, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(v).size(12.0).color(FG)).wrap(),
+                                );
+                            },
+                        );
+                    });
+                    ui.add_space(2.0);
+                }
+
+                if !card.summary.is_empty() {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(&card.summary).size(11.0).color(SUB)).wrap(),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("右键 · 飞到跟前")
+                        .size(10.0)
+                        .color(Color32::from_rgb(108, 119, 140)),
+                );
+            });
+        })
+        .response
+        .rect
+}

@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "fake-star-system"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "bytemuck",
  "console_error_panic_hook",

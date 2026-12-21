@@ -4,7 +4,7 @@
 
 取材三路并集：
   1. 源码中文串：src/*.rs 全部非 ASCII 字符（含 format! 拼接模板与注释里的 UI 文案）
-  2. data/world.json 全部非 ASCII 字符（天体中文名等字段）
+  2. data/world.json 与 data/cards.json 全部非 ASCII 字符（天体中文名、悬停卡片正文等字段）
   3. 运行时动态字表：ASCII 可打印 + CJK 标点 + 全角形式 + 常用符号 + 希腊字母
 
 源字体（只需本地缓存，不入库）：
@@ -26,6 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT / "src"
 WORLD_JSON = ROOT / "data" / "world.json"
+CARDS_JSON = ROOT / "data" / "cards.json"
 SRC_FONT = ROOT / "tools" / ".cache" / "NotoSansSC-Regular.otf"
 OUT_FONT = ROOT / "assets" / "NotoSansSC-subset.otf"
 
@@ -63,6 +64,7 @@ def main() -> int:
     for rs in sorted(SRC_DIR.glob("*.rs")):
         chars |= scan_file(rs)
     chars |= scan_file(WORLD_JSON)
+    chars |= scan_file(CARDS_JSON)
 
     # 剔除控制字符与非字符码位，防字体工具报错
     chars = {c for c in chars if ord(c) >= 0x20 and not 0xD800 <= ord(c) <= 0xDFFF}
