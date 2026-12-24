@@ -1,6 +1,6 @@
 # 构建 + 质量门槛 + 发布物（roadmap A0.9：门禁跑在分支 push / PR，tag 只发 release）
 # - 分支 push / PR：fmt + clippy + test（红则不许合并，打 tag 前门禁已绿）
-# - tag v*：门禁 + 三平台 release 构建（上传 artifact），并创建 GitHub Release 挂上二进制
+# - tag v*：门禁 + Windows/Linux 两平台 release 构建（上传 artifact），并创建 GitHub Release 挂上二进制
 #
 # 注：本机 rust-toolchain.toml 固定 windows-gnu（PortableGit link.exe 蔽 MSVC），
 # CI 不受此限制，用 RUSTUP_TOOLCHAIN 覆盖为各平台官方稳定工具链。
@@ -275,6 +275,8 @@ jobs:
     name: build (${{ matrix.os }})
     # release 产物只在打 tag 时构建；分支 push / PR 只跑门禁（质量 + web 打包 + web 冒烟）
     # needs 挂上全部门禁：任一红则 release 不产出，兑现「打 tag 前门禁已绿」
+    # 平台范围：只出 Windows + Linux。macOS hosted runner 容量不稳定（job 多次重试
+    # 仍领不到 runner 被取消），会连带卡住 Release；v1.0.0 起不再打 macOS 包。
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [quality, web-build, web-smoke, web-smoke-pixels]
     runs-on: ${{ matrix.os }}
@@ -290,10 +292,6 @@ jobs:
             rust: stable
             bin: target/release/fake-star-system
             asset: fake-star-system-linux-x86_64
-          - os: macos-latest
-            rust: stable
-            bin: target/release/fake-star-system
-            asset: fake-star-system-macos-aarch64
     steps:
       - uses: actions/checkout@v4
 
@@ -331,7 +329,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          # 只取三平台二进制；不加 pattern 会连 web-dist 一起下载，
+          # 只取 Windows/Linux 二进制；不加 pattern 会连 web-dist 一起下载，
           # 于是 wasm/js/index.html 也会被挂进 Release（且没有 version.json）。
           pattern: "fake-star-system-*"
           path: dist
@@ -350,7 +348,7 @@ jobs:
   # 若要 hash 长缓存 + 自定义域，按 docs/web-deploy.md 切到 Cloudflare Pages。
   deploy-pages:
     name: Deploy to GitHub Pages
-    # 只依赖 web 的三个门禁：Web 发布不该被 Windows / macOS 二进制构建拖住
+    # 只依赖 web 的三个门禁：Web 发布不该被桌面 release 二进制构建拖住
     # （站点能发、某个平台的 release 构建失败时，二者应各自独立判断）。
     # 触发：tag v*（正式发布）或 workflow_dispatch（手动发预览，可直接从分支发，
     # 免去为预览造 tag；rollback 就重新跑上一个 tag 的 run）。
@@ -382,7 +380,7 @@ jobs:
           node-version: "22"
 
       - name: Stamp version.json + _headers
-        # D2：web 产物带版本号与 commit，与桌面三平台共用 tag
+        # D2：web 产物带版本号与 commit，与桌面 Windows/Linux 两包共用 tag
         run: node tools/prepare-deploy.mjs "${{ github.ref_name }}" "${{ github.sha }}"
 
       - uses: actions/configure-pages@v5

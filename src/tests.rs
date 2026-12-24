@@ -5090,3 +5090,131 @@ fn every_card_renders_inside_canvas() {
         }
     }
 }
+
+/* ============================ 银河四季演示（黄道 × 银道） ============================ */
+
+/// 把一帧的图元全部送进 tessellator，并断言没有非有限坐标。
+fn assert_frame_finite(ctx: &Context, mut out: FullOutput, what: &str) {
+    let shapes = core::mem::take(&mut out.shapes);
+    let prims = ctx.tessellate(shapes, out.pixels_per_point);
+    for (i, p) in prims.iter().enumerate() {
+        assert!(p.clip_rect.is_finite(), "{what}: 第 {i} 个图元 clip 非有限");
+        if let egui::epaint::Primitive::Mesh(mesh) = &p.primitive {
+            for v in &mesh.vertices {
+                assert!(
+                    v.pos.x.is_finite() && v.pos.y.is_finite(),
+                    "{what}: 第 {i} 个图元顶点非有限 {:?}",
+                    v.pos
+                );
+            }
+        }
+    }
+    out.textures_delta.clear();
+}
+
+/// F2 打开演示：整屏交给面板，连续跑帧不崩、图元全部有限。
+#[test]
+fn galaxy_demo_opens_with_f2_and_renders() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    settle(&ctx, &mut app);
+    frame_events(&ctx, &mut app, 3.0, vec![key_event(egui::Key::F2, false)]);
+    assert!(app.galaxy_open(), "F2 应打开银河四季演示");
+
+    for i in 0..12 {
+        let out = frame_events(&ctx, &mut app, 3.1 + i as f64 / 60.0, Vec::new());
+        assert_frame_finite(&ctx, out, "演示面板");
+    }
+}
+
+/// 演示打开时打字不应开搜索（整屏被面板盖住，搜索 HUD 反而会露出半截）。
+#[test]
+fn galaxy_demo_blocks_type_search() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    settle(&ctx, &mut app);
+    app.toggle_galaxy();
+    assert!(app.galaxy_open());
+    type_char(&ctx, &mut app, 3.0, "m");
+    assert!(!app.search_open(), "演示打开时不应进入打字搜索");
+}
+
+/// Esc 只关演示面板，不能顺手把 kiosk 程序退掉。
+#[test]
+fn galaxy_demo_esc_closes_panel_not_app() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    settle(&ctx, &mut app);
+    app.toggle_galaxy();
+    frame_events(&ctx, &mut app, 3.0, Vec::new());
+
+    let out = frame_events(
+        &ctx,
+        &mut app,
+        3.1,
+        vec![key_event(egui::Key::Escape, false)],
+    );
+    assert!(!app.galaxy_open(), "Esc 应关掉演示面板");
+    let closing = out.viewport_output.values().any(|v| {
+        v.commands
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::Close))
+    });
+    assert!(!closing, "Esc 在演示里只关面板，不应退出程序");
+}
+
+/// 一年两端与时刻两端：几何都成立（银道面与地平线正交处最容易出 NaN）。
+#[test]
+fn galaxy_demo_extreme_dates_and_hours_are_finite() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    app.toggle_galaxy();
+    for (day, hour) in [
+        (1.0, 18.0),
+        (79.0, 21.0),
+        (172.0, 23.9),
+        (266.0, 30.0),
+        (355.0, 24.0),
+        (365.0, 19.0),
+    ] {
+        app.galaxy_mut().set_day(day);
+        app.galaxy_mut().set_hour(hour);
+        let out = frame_events(&ctx, &mut app, day / 365.0 * 10.0, Vec::new());
+        assert_frame_finite(&ctx, out, &format!("第 {day} 天 {hour} 点"));
+    }
+}
+
+/// 窗口被压到很小：只画一句提示，不画挤成一团的图，也不能崩。
+#[test]
+fn galaxy_demo_small_window_is_safe() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    app.toggle_galaxy();
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(560.0, 400.0))),
+        time: Some(0.5),
+        predicted_dt: 1.0 / 60.0,
+        ..Default::default()
+    };
+    let out = ctx.run_ui(input, |ui| app.tick(ui));
+    assert_frame_finite(&ctx, out, "小窗口");
+}
+
+/// 中等偏矮的浏览器窗口（高度低于桌面默认值）：面板能过尺寸 guard，但左图偏矮，
+/// 北银极箭头的上下夹取界不能倒置（v1.0.0 wasm 实跑 panic: min > max, min=124, max=105）。
+#[test]
+fn galaxy_demo_short_browser_window_is_safe() {
+    let ctx = Context::default();
+    let mut app = SolarApp::new_headless();
+    app.toggle_galaxy();
+    for (w, h) in [(1280.0, 700.0), (1280.0, 680.0), (1024.0, 640.0)] {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+            time: Some(0.5),
+            predicted_dt: 1.0 / 60.0,
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| app.tick(ui));
+        assert_frame_finite(&ctx, out, &format!("{w}×{h}"));
+    }
+}

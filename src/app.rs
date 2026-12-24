@@ -11,6 +11,7 @@ use eframe::egui::{self, Color32, Id, Pos2, Rect, Sense};
 
 use crate::camera::Camera;
 use crate::draw::{self, Scene};
+use crate::galaxy_view::GalaxyView;
 use crate::linalg::Vec3;
 use crate::quality::{self, Governor, Hardware, Mode};
 use crate::typeahead::{self, Catalog, Jump, TypeSearch};
@@ -153,6 +154,8 @@ pub struct SolarApp {
     selftest: Option<(String, u32)>,
     /// 画质档位状态机（硬件探测 + 帧时自适应 + 手动覆盖）
     governor: Governor,
+    /// 「银河四季」演示面板（F2 开关；打开时盖住整个画布）
+    galaxy: GalaxyView,
     /// 上一帧悬停卡片的矩形（没弹为 None）。正式构建不读，只给测试断言。
     #[cfg_attr(not(test), allow(dead_code))]
     card_rect: Option<Rect>,
@@ -239,6 +242,7 @@ impl SolarApp {
             clock: 0.0,
             selftest: None,
             governor: Governor::headless(),
+            galaxy: GalaxyView::new(),
             card_rect: None,
         }
     }
@@ -263,6 +267,29 @@ impl SolarApp {
 
     fn pointer_over_panel(&self, p: Option<Pos2>) -> bool {
         p.is_some_and(|p| self.panel_rects.iter().any(|r| r.contains(p)))
+    }
+
+    /// 开关「银河四季」演示（F2 与面板按钮共用这条路径）。
+    ///
+    /// 打开时顺手收掉打字搜索、退出纯净地图：演示是整屏界面，
+    /// 半透明面板叠在上面只会互相打架。
+    pub fn toggle_galaxy(&mut self) {
+        self.galaxy.toggle();
+        self.search = None;
+        self.suppress_click = false;
+        if self.galaxy.open {
+            self.scene.clean_map = false;
+        }
+    }
+
+    /// 演示面板是否开着（测试与入口共用）
+    pub fn galaxy_open(&self) -> bool {
+        self.galaxy.open
+    }
+
+    /// 演示面板的可变引用（测试里直接摆弄日期/时刻）
+    pub fn galaxy_mut(&mut self) -> &mut GalaxyView {
+        &mut self.galaxy
     }
 
     /// 飞到预设位姿：注视太阳，距离由视野半径推导，保留当前观察角。
@@ -761,11 +788,20 @@ impl SolarApp {
         }
         let clean_map = self.scene.clean_map;
 
+        // ---------- 银河四季演示（F2）----------
+        // 字母键被打字搜索占用，演示只能用功能键开关（面板里也有按钮）。
+        // 打开时收掉搜索并退出纯净地图——演示自带完整界面，不需要再叠一层半透明面板。
+        if ui.input(|i| i.key_pressed(egui::Key::F2)) {
+            self.toggle_galaxy();
+            ui.ctx().request_repaint();
+        }
+        let galaxy_open = self.galaxy.open;
+
         // ---------- 打字搜索 ----------
         // 必须抢在一切输入处理之前：导航键在这里被 consume_key 吃掉，
         // 后面的 key_pressed / 指针判断就读不到它们了。
-        // 纯净模式下不搜索——否则 HUD 被藏起来，按键却还在后台改查询串。
-        let suppress_click = if clean_map {
+        // 纯净模式 / 演示面板下不搜索——否则界面被盖住，按键却还在后台改查询串。
+        let suppress_click = if clean_map || galaxy_open {
             false
         } else {
             self.handle_type_search(ui)
@@ -785,6 +821,7 @@ impl SolarApp {
             esc,
         ) = ui.input(|i| {
             let press_on_canvas = i.pointer.any_down()
+                && !self.galaxy.open
                 && i.pointer
                     .press_origin()
                     .is_some_and(|p| !self.pointer_over_panel(Some(p)));
@@ -868,6 +905,7 @@ impl SolarApp {
         // 缩放：以光标为锚点
         if let Some(p) = hover
             && !self.pointer_over_panel(hover)
+            && !self.galaxy.open
             && (zoom_f - 1.0).abs() > 1e-4
         {
             self.camera.zoom_at(zoom_f, p, &rect);
@@ -891,7 +929,7 @@ impl SolarApp {
         // 面板上方的光标不算画布悬停（否则轨道名牌会从面板底下冒出来）。
         // 纯净模式连画布命中一起收起：悬停提示、轨道高亮、gizmo/方位牌/天体点击跳转
         // 全部不响应；拖拽环绕、方向键平移、滚轮缩放这类相机操作照常可用。
-        let canvas_hover = if clean_map || self.pointer_over_panel(hover) {
+        let canvas_hover = if clean_map || galaxy_open || self.pointer_over_panel(hover) {
             None
         } else {
             hover
@@ -1050,6 +1088,7 @@ impl SolarApp {
             suppress_click: _,
             clock,
             governor,
+            galaxy,
             selftest: _,
             card_rect: _,
         } = self;
@@ -1058,10 +1097,11 @@ impl SolarApp {
         let mut preset_clicked: Option<String> = None;
         let mut focus_clicked: Option<Jump> = None;
         let mut close_clicked = false;
+        let mut galaxy_clicked = false;
 
         // 纯净地图：所有浮动面板、比例尺、搜索 HUD 都不画；panel_rects 已清空，
-        // 整块画布都算地图，不被面板遮挡。
-        if !clean_map {
+        // 整块画布都算地图，不被面板遮挡。演示面板打开时同理，整屏交给它。
+        if !clean_map && !galaxy.open {
             let ro = draw::readout(camera, rect);
             let ctx = ui.ctx().clone();
 
@@ -1164,6 +1204,19 @@ impl SolarApp {
                             }
                         }
                     });
+                    ui.add_space(6.0);
+                    // 银河四季：黄道面 / 银道面的夹角与四季夜空里的银河（F2 同效）
+                    if ui
+                        .add(egui::Button::new(
+                            egui::RichText::new("银河四季 (F2)").size(12.0),
+                        ))
+                        .on_hover_text(
+                            "看黄道面与银道面 60.19° 的夹角、太阳一年两次穿过银道面，以及从上海看到的四季银河",
+                        )
+                        .clicked()
+                    {
+                        galaxy_clicked = true;
+                    }
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new("显示").color(SUB));
                     ui.horizontal_wrapped(|ui| {
@@ -1631,6 +1684,20 @@ impl SolarApp {
             }
         } // end if !clean_map
 
+        // ---------- 银河四季演示面板 ----------
+        // 最后画：用 Order::Foreground 的浮动区盖住画布与全部面板。
+        // 矩形登记进 panel_rects，下一帧指针落在上面就不算画布，
+        // 相机拖拽/滚轮/天体命中全部让路。
+        if galaxy.open {
+            let r = galaxy.ui(ui, rect);
+            panel_rects.push(r);
+        }
+        if galaxy_clicked {
+            galaxy.open = true;
+            galaxy.set_playing(false);
+            ui.ctx().request_repaint();
+        }
+
         if let Some(key) = preset_clicked {
             self.apply_preset(&key, rect);
         }
@@ -1638,10 +1705,13 @@ impl SolarApp {
             self.scene.light_follow = false;
             self.apply_jump(jump);
         }
-        // Esc /「关闭」按钮（roadmap B2）：桌面保持 kiosk 直接退出；web 上分级——
-        // 先收起面板进纯净地图，面板已收尽再退出浏览器全屏（浏览器不允许脚本关窗）。
-        // 搜索开着时 Esc 已被 handle_type_search 消费，esc_action 里再守一道，免得同帧误关。
-        if (esc || close_clicked)
+        // Esc /「关闭」按钮（roadmap B2）：演示面板开着时，Esc 只关面板——
+        // 桌面 kiosk 下「按一下 Esc 直接退出程序」不能把用户困在演示里再退一次。
+        if esc && self.galaxy.open {
+            self.galaxy.open = false;
+            self.galaxy.set_playing(false);
+            ui.ctx().request_repaint();
+        } else if (esc || close_clicked)
             && let Some(action) = esc_action(
                 cfg!(target_arch = "wasm32"),
                 self.search.is_some(),

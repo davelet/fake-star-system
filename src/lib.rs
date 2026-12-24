@@ -9,6 +9,8 @@ pub mod app;
 pub mod camera;
 pub mod draw;
 pub mod fonts;
+pub mod galactic;
+pub mod galaxy_view;
 pub mod linalg;
 pub mod quality;
 pub mod render3d;
